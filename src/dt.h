@@ -268,7 +268,7 @@ namespace dt {
 		int OptSizeControl_yunbo(double lamasize, std::unordered_map<int, double>& facetSize, std::unordered_map<int, int>& facetNum, std::unordered_map<int, double>& elementSize, std::unordered_map<int, int>& elementNum, Args& args);
 		int OptbyAnisotropicPass(Args& args);
 		int VolumeImprovePass(Args& args);
-		// Refresh q; return the cutoff for the worst optTh fraction (ties included).
+		// Refresh q; rank the worst optTh fraction, capped at 200000 cells (ties included).
 		double prepareQuality(double optTh = 0.2);
 		// Returns the first minimum-quality live physical cell, or -1 if none.
 		int printQuality(double  improve_goal, int& nbad, double& minq, bool outWorst = false);

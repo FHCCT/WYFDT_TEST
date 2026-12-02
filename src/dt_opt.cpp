@@ -2,6 +2,7 @@
 #include "dt_flip_workspace.h"
 #include "dt_refinement_guard.h"
 #include "dt_geometry_guard.h"
+#include <deque>
 #include <exception>
 #include <limits>
 #include <stdexcept>
@@ -10,6 +11,7 @@
 
 namespace {
 int optPlanarDegree = 8; // Internal tuning; <=0 disables the planar insertion sweep.
+constexpr size_t maxQualityCandidates = 200000; // Per-round quantile budget; equal-quality ties are retained.
 constexpr double boundarySurfaceAngleAllowance = 0.1; // degrees, quality-driven mode only
 constexpr double topologyShortEdgeRatio = 1.0 / 200.0;
 // Candidate length relative to the poor seed cell's longest edge. The
@@ -157,9 +159,9 @@ int DT::improve_init(Args& args) {
 }
 
 int DT::TraditionalOptPass(Args& args) {
-	int nLoop = 3, nbad = 0;
+	int nbad = 0;
 	double improve_goal = 1, minD = 0, minAvgD = 0, maxD = 0, maxAvgD = 0, minq;
-	nLoop = std::max(args.optloop, nLoop);
+	int nLoop = args.optloop;
 
 	improve_Metric = SUS_METRIC;
 	improve_goal = prepareQuality(args.optTh);
@@ -197,12 +199,12 @@ int DT::TraditionalOptPass(Args& args) {
 }
 
 int DT::OptbyAnisotropicPass(Args& args) {
-	int nLoop = 10, nbad = 0, splitcontract_old = INT_MAX;
+	int nbad = 0, splitcontract_old = INT_MAX;
 	double improve_goal = 1, minD = 0, minAvgD = 0, maxD = 0, maxAvgD = 0, minq;
 	optflipdeep = 0;
 	improve_Metric = 5;//Anisotropic quality check
 	improve_goal = 0.0288675;
-	nLoop = args.optloop;// std::max(args.optloop, 3);
+	int nLoop = args.optloop;
 	minVolume_bw = 1e-16;
 
 	for (int loop = 0; loop < nLoop; loop++) {
@@ -253,7 +255,7 @@ int DT::OptbyAnisotropicPass(Args& args) {
 }
 
 int DT::OrthogonalityOptPass(Args& args) {
-    const int nLoop=std::max(args.optloop,3);
+	int nLoop = args.optloop;
     int nbad=0;
     double minq;
 	improve_Metric = 8; //Orthogonality
@@ -642,13 +644,13 @@ int DT::smoothPeriodicBoundaryGroup(const std::vector<int>& group, double floor)
 
 int DT::QuicklyOptPass(Args& args) {
     if (infolevel > 0) meshLogger->info("QuicklyOptPass");
-    const int rounds = std::max(2, args.optloop);
+	int nLoop = args.optloop;
     optflipdeep = 0;
     if (optPlanarDegree > 0) {
         updateminVolume();
         refineHighDegreePlanarPoints(optPlanarDegree);
     }
-    for (int loop = 0; loop < rounds; ++loop) {
+    for (int loop = 0; loop < nLoop; ++loop) {
         updateminVolume();
         improve_step = false;
         flipEdgPass(1);
@@ -682,19 +684,9 @@ int DT::OptSizeControl_yunbo(double lamasize,
         ~DeferredTopologyRepair() { deferred = saved; }
     } deferredRepair(topologyRepairDeferred);
 
-    const int nLoop = std::max(args.optloop, 3);
+	int nLoop = args.optloop;
     int nbad = 0;
     double minq;
-    struct splitSort {
-        int EdgeID;
-        int geoID;
-        double len;
-        bool feature;
-    };
-    // Reuse capacity between rounds; contents describe only the frozen scan below.
-    std::vector<splitSort> waitsplit;
-    std::vector<unsigned char> boundarySelected;
-    std::vector<double> boundaryLength;
     std::vector<int> nearTets;
 	optflipdeep = 0;
 
@@ -707,7 +699,17 @@ int DT::OptSizeControl_yunbo(double lamasize,
         return count > 0 && GeoNum[geoID] < count;
     };
 
+    if (infolevel > 0)
+        meshLogger->info("Size control: global size={}, facet size targets={}, facet count targets={}, region size targets={}, region count targets={}",
+            lamasize, facetSize.size(), facetNum.size(), elementSize.size(), elementNum.size());
+    if (infolevel > 1) {
+        const std::map<int, double> regionSizes(elementSize.begin(), elementSize.end());
+        for (const auto& target : regionSizes)
+            meshLogger->debug("Size control region: GeoID={} size={}", target.first, target.second);
+    }
+
     auto runRefinement = [&]() {
+        MeshStageLog stageLog(*this, "Size-control refinement");
         int stop = 0;
         {
         // Refinement changes acceptance only within this scope.
@@ -733,175 +735,92 @@ int DT::OptSizeControl_yunbo(double lamasize,
 			FacetNum[fid]++;
 		}
 
-        waitsplit.clear();
-        boundarySelected.assign(SurEdgs.size(), 0);
-        boundaryLength.assign(SurEdgs.size(), -1.0);
 
-		for (int i = 0; i < Elems.size(); i++) {
-			if (isDelEle(i) || ishulltet(i) || isvirtualtet(i))
-				continue;
-
-			int geoID = Elems[i].geo;
-
-            double maxBoundaryLength[2] = {0, 0};
-            int maxBoundaryEdge[2] = {-1, -1};
-			for (int j = 0; j < 6; j++) {
-				int p1 = Elems[i].form[Egid[j][0]];
-				int p2 = Elems[i].form[Egid[j][1]];
-
-                if (!isbndpnt(p1) || !isbndpnt(p2)) continue;
-                const int* entry = BndEdg.find(p1, p2);
-                if (!entry) continue;
-                const int edge = *entry;
-                if (isDelSurEdg(edge) || lockE.count(edge)) continue;
-                double& dis = boundaryLength[edge];
-                if (dis < 0) dis = distance(Nodes[p1].pt, Nodes[p2].pt);
-                const int kind = SurEdgs[edge].constrain > 0 ? 1 : 0;
-                if (dis > maxBoundaryLength[kind]) {
-                    maxBoundaryLength[kind] = dis;
-                    maxBoundaryEdge[kind] = edge;
-                }
-			}
-
-            // A longer ordinary edge must not hide a feature-edge candidate.
-            for (int kind = 1; kind >= 0; --kind) {
-                const int edge = maxBoundaryEdge[kind];
-                if (edge < 0 || !needsSplit(geoID, maxBoundaryLength[kind])) continue;
-                waitsplit.push_back({ edge, geoID, maxBoundaryLength[kind], kind == 1 });
-                boundarySelected[edge] = 1;
-            }
-		}
-		
         const bool hasFacetTargets = !facetSize.empty() || !facetNum.empty();
-		for (int i = 0; hasFacetTargets && i < SurEdgs.size(); i++) {
-            if (isDelSurEdg(i) || lockE.count(i) || boundarySelected[i]) continue;
-            double& dis = boundaryLength[i];
-            if (dis < 0) dis = distance(Nodes[SurEdgs[i].iStart].pt, Nodes[SurEdgs[i].iEnd].pt);
-			for (int j = 0; j < SurEdgs[i].face.size(); j++) {
-                const int fid = SurTris[SurEdgs[i].face[j]].parent;
+        const auto facetNeedsSplit = [&](int edge, double length) {
+            if (!hasFacetTargets) return false;
+            for (int face : SurEdgs[edge].face) {
+                const int fid = SurTris[face].parent;
                 const auto size = facetSize.find(fid);
+                const auto count = facetNum.find(fid);
+                const bool countTarget = count != facetNum.end() && count->second > 0;
+                if (countTarget && FacetNum[fid] >= count->second) continue;
                 if (size != facetSize.end() && size->second > 0) {
-                    if (!(dis > size->second)) continue;
-                    const auto count = facetNum.find(fid);
-                    if (count != facetNum.end() && count->second > 0 && FacetNum[fid] >= count->second)
-                        continue;
-                } else {
-                    const auto count = facetNum.find(fid);
-                    if (count == facetNum.end() || count->second <= 0 || FacetNum[fid] >= count->second)
-                        continue;
-                }
-                waitsplit.push_back({ i, -fid, dis, SurEdgs[i].constrain > 0 });
-                break;
-			}
-		}
-
-		// °´ len µÝÔöÅÅÐò
-		std::sort(waitsplit.begin(), waitsplit.end(),
-			[](const splitSort& a, const splitSort& b) {
-                if (a.feature != b.feature) return a.feature > b.feature;
-				return a.len > b.len;
-			});
-
-        // 3. Execute the same length-sorted boundary candidates and live count guards.
-
-
-		for (auto it : waitsplit) {
-            if (isDelSurEdg(it.EdgeID) || lockE.count(it.EdgeID)) continue;
-			if (it.geoID>0 && elementNum[it.geoID]>0 && GeoNum[it.geoID] > elementNum[it.geoID])
-				continue;
-			if (it.geoID < 0) {
-				int fid = -it.geoID;
-				if (facetNum[fid]>0 && FacetNum[fid] > facetNum[fid])
-					continue;
-			}
-            const int edge = longestRefinementBoundaryEdge(*this, it.EdgeID);
-            if (edge >= 0 && splitEdg(edge) > 0) ++stop;
-		}
-
-        // 4. Recount after successful boundary splits.
-        if (stop != 0) {
-            GeoNum.clear();
-			for (int i = 0; i < Elems.size(); i++) {
-                if (isDelEle(i) || ishulltet(i) || isvirtualtet(i)) continue;
-                GeoNum[Elems[i].geo]++;
+                    if (length > size->second) return true;
+                } else if (countTarget) return true;
             }
-        }
-        // 5. Protect nearby boundary edges only for size-driven interior candidates.
+            return false;
+        };
+
+        // One live worklist for both kinds of edge. Only the changed cavity is
+        // rescheduled; recycled element slots below the scan position are not lost.
+        std::deque<int> pending;
+        std::vector<unsigned char> queued(Elems.size(), 0);
+        const auto enqueue = [&](int t) {
+            if (isDelEle(t) || ishulltet(t) || isvirtualtet(t)) return;
+            if (queued.size() <= static_cast<size_t>(t)) queued.resize(Elems.size(), 0);
+            if (!queued[t]) { queued[t] = 1; pending.push_back(t); }
+        };
+        for (int t = 0; t < static_cast<int>(Elems.size()); ++t) enqueue(t);
         RefinementBoundaryEdges refinementBoundary(*this);
-        int redirected = 0, boundarySplits = 0;
-        // Continue through cells appended by successful insertions, as in the
-        // original size-control pass. Freezing this limit defers size work and
-        // leaves too few new cells available to the following optimization.
-		for (int i = 0; i < static_cast<int>(Elems.size()); i++) {
-			if (isDelEle(i) || ishulltet(i) || isvirtualtet(i))
-				continue;
-
-			int geoID = Elems[i].geo;
-
-			double maxEdgLen = 0;
-			int maxEdgIdx = -1;
-			for (int j = 0; j < 6; j++) {
-				int p1 = Elems[i].form[Egid[j][0]];
-				int p2 = Elems[i].form[Egid[j][1]];
-
-                const double dis = distance(Nodes[p1].pt, Nodes[p2].pt);
-                // A non-longest edge cannot change the selected candidate.
-                if (dis > maxEdgLen && !isBndEdg(p1, p2)) {
-					maxEdgLen = dis;
-					maxEdgIdx = j;
-				}
-			}
-
-            const bool ifsplit = needsSplit(geoID, maxEdgLen);
-
-			if (ifsplit && maxEdgIdx >= 0) {
-				int p1 = Elems[i].form[Egid[maxEdgIdx][0]];
-				int p2 = Elems[i].form[Egid[maxEdgIdx][1]];
-
-				double addV[3] = { 0.5 * (Nodes[p1].pt[0] + Nodes[p2].pt[0]), 0.5 * (Nodes[p1].pt[1] + Nodes[p2].pt[1]), 0.5 * (Nodes[p1].pt[2] + Nodes[p2].pt[2]) };
-                const int boundaryEdge = refinementBoundary.nearby(addV, maxEdgLen, geoID);
+        int redirected = 0, boundarySplits = 0, interiorSplits = 0;
+        while (!pending.empty()) {
+            const int i = pending.front(); pending.pop_front(); queued[i] = 0;
+            if (isDelEle(i) || ishulltet(i) || isvirtualtet(i)) continue;
+            const int geoID = Elems[i].geo;
+            double maxEdgLen = 0;
+            int p1 = -1, p2 = -1, boundaryEdge = -1;
+            for (int j = 0; j < 6; ++j) {
+                const int a = Elems[i].form[Egid[j][0]], b = Elems[i].form[Egid[j][1]];
+                const double length = distance(Nodes[a].pt, Nodes[b].pt);
+                if (length <= maxEdgLen) continue;
+                const int* entry = isbndpnt(a) && isbndpnt(b) ? BndEdg.find(a, b) : nullptr;
+                const int edge = entry ? *entry : -1;
+                if (edge >= 0 && refinementBoundary.protectedEdge(edge)) continue;
+                if (!needsSplit(geoID, length) && !(edge >= 0 && facetNeedsSplit(edge, length))) continue;
+                maxEdgLen = length; p1 = a; p2 = b; boundaryEdge = edge;
+            }
+            if (p1 < 0) continue;
+            double addV[3];
+            for (int k = 0; k < 3; ++k) addV[k] = .5 * (Nodes[p1].pt[k] + Nodes[p2].pt[k]);
+            if (boundaryEdge < 0) {
+                boundaryEdge = refinementBoundary.nearby(addV, maxEdgLen, geoID);
                 if (boundaryEdge >= 0) {
                     ++redirected;
-                    // Redirection does not transfer the interior edge's size
-                    // violation to an already short boundary edge.
-                    const double boundarySize = distance(Nodes[SurEdgs[boundaryEdge].iStart].pt,
+                    const double length = distance(Nodes[SurEdgs[boundaryEdge].iStart].pt,
                         Nodes[SurEdgs[boundaryEdge].iEnd].pt);
-                    const int splitEdge = needsSplit(geoID, boundarySize)
-                        ? longestRefinementBoundaryEdge(*this, boundaryEdge) : -1;
-                    if (splitEdge >= 0 && !refinementBoundary.protectedEdge(splitEdge) && splitEdg(splitEdge) > 0) {
-                        ++boundarySplits;
-                        ++stop;
-                    }
-                    // Never fall back to this near-edge interior point after a failed split.
-                    // A successful split can invalidate i, so continue without accessing it.
+                    if (!needsSplit(geoID, length) && !facetNeedsSplit(boundaryEdge, length)) continue;
+                }
+            }
+            if (boundaryEdge >= 0) {
+                const int edge = longestRefinementBoundaryEdge(*this, boundaryEdge);
+                if (edge < 0 || refinementBoundary.protectedEdge(edge)) continue;
+                const int node = splitEdg(edge);
+                if (node <= 0) continue;
+                // Matched/periodic splitting may leave the serial workspace
+                // describing the partner's cavity rather than this point's.
+                if (serialBW.plan.request.node != node) {
+                    findSphere(node, nearTets);
+                    for (int t : nearTets) enqueue(t);
+                }
+                ++boundarySplits;
+            } else {
+                const int node = addNode(addV[0], addV[1], addV[2], .5 * (Nodes[p1].space + Nodes[p2].space));
+                nearTets.assign(1, i);
+                if (BW_insert_vertex(node, nearTets, 1, -1, {{p1, p2}}) != 1) {
+                    DelNod(node);
                     continue;
                 }
+                ++interiorSplits;
+            }
+            ++stop;
+            for (int t : serialBW.plan.newElements) enqueue(t);
+            // Longest-boundary-edge propagation can operate outside this cell.
+            enqueue(i);
+        }
+        if (infolevel > 1) meshLogger->info("Unified refinement: boundary={} interior={} redirected={}",
+            boundarySplits, interiorSplits, redirected);
 
-				int iNod = addNode(addV[0], addV[1], addV[2], Nodes[p1].space * 0.5 + Nodes[p2].space * 0.5);
-
-				int searchtet = i;
-				locate_pnt(iNod, searchtet);
-				if (isvirtualtet(searchtet)) {
-					DelNod(iNod);
-					continue;
-				}
-
-				//add inner point
-				nearTets.assign(1, searchtet);
-
-				int ret = BW_insert_vertex(iNod, nearTets, 1, -1, {{p1, p2}});
-				if (ret == 1) {//success
-					stop++;
-					continue;
-				}
-				else {//failed
-					DelNod(iNod);
-				}
-			}
-		}
-
-        if (infolevel > 1) meshLogger->info("Refine near boundary edges: redirected={} split={} deferred={}",
-            redirected, boundarySplits, redirected - boundarySplits);
         }
         return stop;
     };
@@ -920,9 +839,11 @@ int DT::OptSizeControl_yunbo(double lamasize,
 
     // Bounded segment search performed best with optimization before refinement.
     for (int loop = 0; loop < nLoop; ++loop) {
+        if (infolevel > 0) meshLogger->info("Size-control round {}/{}", loop + 1, nLoop);
         improve_step = true;
         const bool worstNeedsOptimization = runOptimization();
         const int stop = runRefinement();
+		//outTempMesh("./temp"+std::to_string(loop) + ".vtk");
         // Finish small remaining size tasks locally instead of another global sweep.
         if (stop < 20 && !worstNeedsOptimization) break;
     }
@@ -931,15 +852,16 @@ int DT::OptSizeControl_yunbo(double lamasize,
     deferredRepair.resume();
     Args optimizationArgs = args;
     optimizationArgs.optloop = 4;
+    optimizationArgs.optTh = 0.1;
     return QuicklyOptPass(optimizationArgs);
 }
 
 int DT::QuicklyOptCoarsePass(Args& args) {
-	int nLoop = 3, nbad = 0;
+	int nbad = 0;
 	double improve_goal = 1, minD = 0, minAvgD = 0, maxD = 0, maxAvgD = 0, minq;
 	improve_Metric = 1;
 	improve_goal = SUS_METRIC;
-	nLoop = std::max(args.optloop, 1);
+	int nLoop = args.optloop;
 	prepareQuality();
 	for (int loop = 0; loop < nLoop; loop++) {
 		printQuality(improve_goal, nbad, minq, false);
@@ -1079,6 +1001,8 @@ double DT::prepareQuality(double optTh) {
 		Elems[i].q = q;
 	}
     // Rank physical cells only, using the just-refreshed active metric.
+    // A fixed fraction would keep optimizing millions of already good cells
+    // as the distribution improves. Cap its rank while retaining small-mesh behavior.
     // Non-finite values cannot participate in an ordered quality distribution.
     std::vector<double> qualities;
     qualities.reserve(Elems.size());
@@ -1087,13 +1011,14 @@ double DT::prepareQuality(double optTh) {
         if (std::isfinite(Elems[t].q)) qualities.push_back(Elems[t].q);
     }
     double improve_goal = -std::numeric_limits<double>::infinity();
+    size_t count = 0;
     if (optTh > 0 && !qualities.empty()) {
         // Nearest rank: ceil(optTh * N). Avoid rounding an integral product
         // one ulp upwards into the next rank (for example, 0.07 * 100).
         const double target = std::nextafter(optTh * qualities.size(),
             -std::numeric_limits<double>::infinity());
-        const size_t count = std::min(qualities.size(), std::max(size_t(1),
-            static_cast<size_t>(std::ceil(target))));
+        count = std::min(maxQualityCandidates, std::min(qualities.size(), std::max(size_t(1),
+            static_cast<size_t>(std::ceil(target)))));
         const size_t rank = count - 1;
         std::nth_element(qualities.begin(), qualities.begin() + rank, qualities.end());
         // Topology uses <=, smoothing uses <. Include the selected rank and
@@ -1102,8 +1027,9 @@ double DT::prepareQuality(double optTh) {
             std::numeric_limits<double>::infinity());
     }
     if (infolevel > 1) meshLogger->debug(
-        "Quality quantile: metric={} fraction={} goal={:.17g} cells={}",
-        improve_Metric, optTh, improve_goal, qualities.size());
+        "Quality quantile: metric={} fraction={} goal={:.17g} cells={} target={} effective_fraction={:.6g}",
+        improve_Metric, optTh, improve_goal, qualities.size(), count,
+        qualities.empty() ? 0.0 : double(count) / qualities.size());
     return improve_goal;
 }
 
@@ -1936,21 +1862,35 @@ int DT::insertInteriorRepair(int tet) {
     });
     BWPlan& plan = serialBW.plan;
     int plansLeft=6, smoothLeft=2;
-    for (int edge : order) {
-        const int a = target.form[Egid[edge][0]], b = target.form[Egid[edge][1]];
-        if (isBndEdg(a,b) || !(lengths[edge] > 0)) continue;
+    for (size_t attempt = 0; attempt <= order.size(); ++attempt) {
+        const bool circumcenter = attempt == order.size();
         BWRequest request;
         request.info = 1; request.trackAccess = false;
         // Optimization insertion may temporarily lower shape/angle quality.
         // Geometry and a local volume floor govern this step instead.
         request.acceptance = BWAcceptance::VolumeOnly;
         request.seeds.push_back(tet); request.initShell = initBWshell;
-        request.midpointEdge = {{a, b}};
-        request.space = (Nodes[a].space + Nodes[b].space) * 0.5;
-        for (int k = 0; k < 3; ++k)
-            request.point[k] = Nodes[a].pt[k] + (Nodes[b].pt[k] - Nodes[a].pt[k]) * 0.5;
-        if (planBWOnEdge(*this, request, plan) != BWStatus::Ready &&
-            !rescueInteriorPlan(plan,tet,plansLeft,smoothLeft,std::sqrt(lengths[order[0]]))) continue;
+        if (circumcenter) {
+            // Last candidate: retain the exact circumcenter, after all edge
+            // points and their existing local rescue attempts have failed.
+            if (!calCircum(Nodes[target.form[0]].pt, Nodes[target.form[1]].pt,
+                Nodes[target.form[2]].pt, Nodes[target.form[3]].pt,
+                request.point.data(), nullptr)) continue;
+            if (!std::isfinite(request.point[0]) || !std::isfinite(request.point[1]) ||
+                !std::isfinite(request.point[2])) continue;
+            for (int v : target.form) request.space += Nodes[v].space * 0.25;
+            if (planBW(*this, request, plan) != BWStatus::Ready) continue;
+        } else {
+            const int edge = order[attempt];
+            const int a = target.form[Egid[edge][0]], b = target.form[Egid[edge][1]];
+            if (isBndEdg(a,b) || !(lengths[edge] > 0)) continue;
+            request.midpointEdge = {{a, b}};
+            request.space = (Nodes[a].space + Nodes[b].space) * 0.5;
+            for (int k = 0; k < 3; ++k)
+                request.point[k] = Nodes[a].pt[k] + (Nodes[b].pt[k] - Nodes[a].pt[k]) * 0.5;
+            if (planBWOnEdge(*this, request, plan) != BWStatus::Ready &&
+                !rescueInteriorPlan(plan,tet,plansLeft,smoothLeft,std::sqrt(lengths[order[0]]))) continue;
+        }
         if (std::find(plan.cavity.begin(), plan.cavity.end(), tet) == plan.cavity.end()) continue;
         // Reject cross-region cavities and enforce the remaining growth budget.
         const int region = Elems[tet].geo;
@@ -1979,8 +1919,8 @@ int DT::insertInteriorRepair(int tet) {
                 Nodes[face.vertices[1]].pt);
             if (!std::isfinite(volume) || !(volume > volumeFloor)) { valid = false; break; }
         }
-        if (!valid && !rescueInteriorPlan(plan,tet,plansLeft,smoothLeft,
-            std::sqrt(lengths[order[0]]))) continue;
+        if (!valid && (circumcenter || !rescueInteriorPlan(plan,tet,plansLeft,smoothLeft,
+            std::sqrt(lengths[order[0]])))) continue;
         // Rescue can replace the planned cavity; derive its growth again.
         const size_t committedGrowth=plan.faces.size()>plan.cavity.size()
             ? plan.faces.size()-plan.cavity.size():0;
@@ -1990,6 +1930,21 @@ int DT::insertInteriorRepair(int tet) {
             for (const BWFace& face : plan.faces)
                 replacement.push_back({{proposedNode,face.vertices[0],face.vertices[1],face.vertices[2]}});
             if (!acceptOrthogonalPatch(plan.cavity,replacement,proposedNode,plan.request.point.data())) continue;
+        }
+        if (circumcenter) {
+            // Circumcenters can also subdivide a sliver into worse cells.
+            // Accept this last attempt only when its actual cavity does not
+            // lose minimum shape quality; the earlier insertion policy stays unchanged.
+            double oldMinimum = DBL_MAX, newMinimum = DBL_MAX;
+            for (int cell : plan.cavity) {
+                const int* v = Elems[cell].form;
+                oldMinimum = std::min(oldMinimum, quality_sus(Nodes[v[0]].pt,
+                    Nodes[v[1]].pt, Nodes[v[2]].pt, Nodes[v[3]].pt));
+            }
+            for (const BWFace& face : plan.faces)
+                newMinimum = std::min(newMinimum, quality_sus(plan.request.point.data(),
+                    Nodes[face.vertices[0]].pt, Nodes[face.vertices[1]].pt, Nodes[face.vertices[2]].pt));
+            if (!(newMinimum >= oldMinimum)) continue;
         }
         std::vector<int>& slots = serialBW.slots;
         slots.clear(); slots.reserve(plan.faces.size());
@@ -2002,6 +1957,8 @@ int DT::insertInteriorRepair(int tet) {
         }
         commitBW(*this,plan,node,slots); finishBW(*this,plan);
         --topologyInteriorPointBudget; topologyInteriorCellBudget -= committedGrowth;
+        if (circumcenter && infolevel > 1)
+            meshLogger->debug("Interior circumcenter insertion succeeded: seed={} node={}", tet, node);
         // Leave quality recovery to subsequent topology/smoothing passes.
         return 1;
     }
@@ -4955,6 +4912,10 @@ int DT::flipEdgWithTrial(int index, int deep, std::unique_ptr<DT>& trial, bool q
             meshLogger->debug("Local topology trial rejected");
             return 0;
         }
+    } catch (const std::exception& error) {
+        trial.reset();
+        meshLogger->debug("Local topology trial rejected: {}", error.what());
+        return 0;
     } catch (...) {
         trial.reset(); // Discard partially initialized state after an exception.
         meshLogger->debug("Local topology trial rejected");

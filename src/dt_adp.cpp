@@ -302,6 +302,8 @@ int DT::adaptation_by_YunBoSzieControl(
 	std::unordered_map<int, int>& elementNum) {
 
 	//Rebuild TOPO
+    args.constrain = 0;
+    args.growsize = -1;
 	if (!dt_init(mesh, args)) return 1;
     MeshStageLog stageLog(*this, "adaptation_by_YunBoSzieControl", 1, MeshStageSummary::MeshCount);
 	buildTetInfo(mesh, args);
@@ -315,7 +317,6 @@ int DT::adaptation_by_YunBoSzieControl(
 	
 	//Mesh Improvement
 	args.optlevel = 20;
-	args.optloop = std::max(args.optloop, 4);
 	improve_init(args);
 	OptSizeControl_yunbo(lamasize, facetSize, facetNum, elementSize, elementNum, args);
 

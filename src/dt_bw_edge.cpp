@@ -75,7 +75,7 @@ bool betterPosition(DT& mesh, const BWPlan& best, EdgeQuality a,
 
 BWStatus planBWOnEdge(DT& mesh, const BWRequest& request, BWPlan& plan) {
     const int a = request.midpointEdge[0], b = request.midpointEdge[1];
-    if (request.fixedEdgePoint || request.info == 0 || request.anisotropic || a < 0 || b < 0 || a == b ||
+    if (request.info == 0 || request.anisotropic || a < 0 || b < 0 || a == b ||
         a >= static_cast<int>(mesh.Nodes.size()) || b >= static_cast<int>(mesh.Nodes.size()) ||
         a == mesh.ghost || b == mesh.ghost || mesh.isDelNod(a) || mesh.isDelNod(b))
         return planBW(mesh, request, plan);
@@ -86,6 +86,13 @@ BWStatus planBWOnEdge(DT& mesh, const BWRequest& request, BWPlan& plan) {
     if (status == BWStatus::Ready) {
         bestQuality = fillQuality(mesh, plan);
         if (bestQuality.angle >= 0.1 && bestQuality.jacobian >= 0.001) return status;
+    }
+    if (original.fixedEdgePoint) {
+        // Matched points must stay in place, but still obey the refinement floor.
+        if (status == BWStatus::Ready && original.acceptance == BWAcceptance::VolumeOnly &&
+            (bestQuality.angle < 0.001 || bestQuality.jacobian < 1e-5))
+            return plan.status = BWStatus::Rejected;
+        return status;
     }
     // Only poor/failed edge candidates pay for at most four extra BW plans.
     // Keep the original valid point when no better valid position is found.
@@ -104,6 +111,12 @@ BWStatus planBWOnEdge(DT& mesh, const BWRequest& request, BWPlan& plan) {
             status = BWStatus::Ready;
         }
     }
+    // A positive volume alone does not make an edge point usable. The bounded
+    // search already measures these quantities; do not commit its extremely
+    // thin fallback and seed another generation of near-boundary slivers.
+    if (status == BWStatus::Ready && original.acceptance == BWAcceptance::VolumeOnly &&
+        (bestQuality.angle < 0.001 || bestQuality.jacobian < 1e-5))
+        return plan.status = BWStatus::Rejected;
     return status;
 }
 }

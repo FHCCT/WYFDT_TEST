@@ -123,7 +123,7 @@ int DT::dt_init(Mesh &mesh, Args &args)
 	meshLogger->set_level(infolevel == 0 ? spdlog::level::err : infolevel == 1 ? spdlog::level::info
 																			   : spdlog::level::debug);
 	if (infolevel > 0)
-		meshLogger->info("Version 2026.12.02");
+		meshLogger->info("Version 2026.12.09");
 	MeshStageLog initLog(*this, "Initialize");
 	if (infolevel > 0)
 		meshLogger->info("Input mesh: points={} segments={} triangles={} tets={}",

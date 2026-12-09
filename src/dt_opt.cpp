@@ -699,9 +699,6 @@ int DT::OptSizeControl_yunbo(double lamasize,
         return count > 0 && GeoNum[geoID] < count;
     };
 
-    if (infolevel > 0)
-        meshLogger->info("Size control: global size={}, facet size targets={}, facet count targets={}, region size targets={}, region count targets={}",
-            lamasize, facetSize.size(), facetNum.size(), elementSize.size(), elementNum.size());
     if (infolevel > 1) {
         const std::map<int, double> regionSizes(elementSize.begin(), elementSize.end());
         for (const auto& target : regionSizes)
@@ -797,11 +794,15 @@ int DT::OptSizeControl_yunbo(double lamasize,
                 if (edge < 0 || refinementBoundary.protectedEdge(edge)) continue;
                 const int node = splitEdg(edge);
                 if (node <= 0) continue;
-                // Matched/periodic splitting may leave the serial workspace
-                // describing the partner's cavity rather than this point's.
-                if (serialBW.plan.request.node != node) {
+                // A nested paired/periodic attempt can overwrite this workspace.
+                // Rejected plans may contain unallocated (-1) element slots.
+                const auto& plan = serialBW.plan;
+                if (plan.status != BWStatus::Inserted || plan.request.node != node) {
                     findSphere(node, nearTets);
                     for (int t : nearTets) enqueue(t);
+                }
+                if (plan.status == BWStatus::Inserted) {
+                    for (int t : plan.newElements) enqueue(t);
                 }
                 ++boundarySplits;
             } else {
@@ -811,10 +812,10 @@ int DT::OptSizeControl_yunbo(double lamasize,
                     DelNod(node);
                     continue;
                 }
+                for (int t : serialBW.plan.newElements) enqueue(t);
                 ++interiorSplits;
             }
             ++stop;
-            for (int t : serialBW.plan.newElements) enqueue(t);
             // Longest-boundary-edge propagation can operate outside this cell.
             enqueue(i);
         }

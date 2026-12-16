@@ -9,7 +9,7 @@ double refineBWSizeLowerBound(DT& mesh, int tet) {
         lower = std::numeric_limits<double>::max();
         for (int node : mesh.Elems[tet].form) {
             const auto& n = mesh.Nodes[node];
-            // Bound distances and products, including the inf*0 case when grow=1.
+            // Bound distances and products for the early rejection test.
             // Outside this safe finite range, use only the existing minEdge bound.
             if (!(n.space >= 1e-100 && n.space <= 1e100) ||
                 !(std::abs(n.pt[0]) <= 1e100 && std::abs(n.pt[1]) <= 1e100 && std::abs(n.pt[2]) <= 1e100)) {
@@ -333,23 +333,9 @@ void recordInitialResult(DT& mesh, BWPlan& plan, int& anchor) {
 // queues. Rejection flags are applied only after all readers have finished.
 // Both callers have already checked eligibility on the frozen mesh.
 bool makeRefineRequest(DT& mesh, int tet, const Args& args, BWRequest& request) {
-    mesh.calBarycenter(tet, request.point.data());
-    request.space = 0;
-    const int* vertices = mesh.Elems[tet].form;
     const double lower = args.size * refineBWSizeLowerBound(mesh, tet);
-    double length[4];
-    for (int j = 0; j < 4; ++j) {
-        const int node = vertices[j];
-        length[j] = mesh.distance(request.point.data(), mesh.Nodes[node].pt);
-        if (length[j] < lower && length[j] < args.size * mesh.Nodes[node].space) return false;
-        request.space += mesh.Nodes[node].space + length[j] * (mesh.growsize - 1);
-    }
-    request.space /= 4.;
-    if (mesh.maxEdge > 0) request.space = std::min(mesh.maxEdge, request.space);
-    if (mesh.minEdge > 0) request.space = std::max(mesh.minEdge, request.space);
-    for (int j = 0; j < 4; ++j)
-        if (length[j] < args.size * request.space &&
-            length[j] < args.size * mesh.Nodes[vertices[j]].space) return false;
+    if (!mesh.refineCandidateSize(tet, args.size, request.point.data(), request.space, lower))
+        return false;
 
     // Most inspected cells fail the cheap size test. Initialize planning-only
     // state after it passes; calBarycenter already overwrites all coordinates.

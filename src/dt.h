@@ -157,7 +157,7 @@ namespace dt {
 		double maxW[3], minW[3], dist_max;
 		double minEdge = -1;
 		double maxEdge = -1;
-		double growsize = -1;
+		double growsize = 1;
 		int initBWshell = 0;
 		int addst = 0;
 		int addstbnd = 0;
@@ -490,6 +490,7 @@ namespace dt {
 		void vecTimesMatrix13_33(double* vec, double* Matric, double* vecans);
 		void  projectPointToPlane(double* v1, double* v2, double* v3, double* p, double* projection);
 		void calFactor(int n, int& a, int& b, int& c);
+		bool refineCandidateSize(int tet, double spacing, double* point, double& space, double lowerBound = 0);
 		void calBarycenter(int i, double* pnt);
 		void distanceToPlane(double p1[3], double p2[3], double p3[3], double p4[3], double& dis);
 		void vsub3( double a[3],  double b[3], double r[3]);

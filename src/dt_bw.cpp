@@ -190,14 +190,20 @@ bool isBoundaryTriangle(DT& m, const BWRequest& request, int a, int b, int c) {
 
 // Location is read-only and runs against the frozen mesh. Walk-only cells do
 // not affect the final plan once the containing cell has been determined.
-int locateRequest(DT& m, BWPlan& p, int& tet) {
+template<bool firstSeparatingFace>
+int walkToPoint(DT& m, BWPlan& p, int& tet) {
+    constexpr int maxSteps = firstSeparatingFace ? 64 : 10000;
     if (!validTet(m, tet)) { p.status = BWStatus::Stale; return 100; }
     const int init = tet;
     if (m.ishulltet(tet)) tet = m.getNeig(tet, 3);
     int prev = -1, zero[2] = {-1, -1};
-    for (int attempt = 0; attempt < 10000; ++attempt) {
+    for (int attempt = 0; attempt < maxSteps; ++attempt) {
         if (!validTet(m, tet)) { p.status = BWStatus::Stale; return 100; }
-        if (m.ishulltet(tet) || (prev != -1 && tet == init)) return 1;
+        if (m.ishulltet(tet)) return 1;
+        if (prev != -1 && tet == init) {
+            if (p.request.info != 0) return 1;
+            break;
+        }
         double smallest = DBL_MAX;
         int nextFace = -1;
         zero[0] = zero[1] = -1;
@@ -209,10 +215,7 @@ int locateRequest(DT& m, BWPlan& p, int& tet) {
             const double ori = p.request.midpointOnFace(b, c, d) ? 0.0 :
                 GEOM_FUNC::orient3d(m.Nodes[b].pt, m.Nodes[c].pt, m.Nodes[d].pt, p.request.point.data());
             if (ori < 0) {
-                // Initial cells form a Delaunay triangulation: walk through a
-                // separating face immediately. Constrained/refinement requests
-                // keep the area-normalized choice on their general mesh.
-                if (p.request.info == 0) { nextFace = f; break; }
+                if (firstSeparatingFace) { nextFace = f; break; }
                 const double value = ori / std::max(m.calArea(m.Nodes[b].pt, m.Nodes[c].pt, m.Nodes[d].pt), 1e-30);
                 if (value < smallest) { smallest = value; nextFace = f; }
             } else if (ori == 0) {
@@ -238,8 +241,19 @@ int locateRequest(DT& m, BWPlan& p, int& tet) {
         }
         return 1;
     }
-    p.status = BWStatus::Rejected;
     return 100;
+}
+
+int locateRequest(DT& m, BWPlan& p, int& tet) {
+    if (p.request.info == 0) {
+        const int seed = tet;
+        const int loc = walkToPoint<true>(m, p, tet);
+        if (loc != 100 || p.status != BWStatus::Ready) return loc;
+        // A first-face walk can follow a long fan of thin cells. Restart from
+        // the original hint so the normalized walk can choose a different path.
+        tet = seed;
+    }
+    return walkToPoint<false>(m, p, tet);
 }
 
 // The shell walk owns no locks and writes no mesh markers.

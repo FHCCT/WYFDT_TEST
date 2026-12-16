@@ -123,7 +123,7 @@ int DT::dt_init(Mesh &mesh, Args &args)
 	meshLogger->set_level(infolevel == 0 ? spdlog::level::err : infolevel == 1 ? spdlog::level::info
 																			   : spdlog::level::debug);
 	if (infolevel > 0)
-		meshLogger->info("Version 2026.12.09");
+		meshLogger->info("Version 2026.12.16");
 	MeshStageLog initLog(*this, "Initialize");
 	if (infolevel > 0)
 		meshLogger->info("Input mesh: points={} segments={} triangles={} tets={}",
@@ -143,7 +143,7 @@ int DT::dt_init(Mesh &mesh, Args &args)
 	maxEdge = args.maxEdge <= 0 ? -1 : args.maxEdge;
 	if (minEdge != -1 && maxEdge != -1 && maxEdge < minEdge)
 		maxEdge = -1;
-	growsize = args.growsize < 1 ? 1 : args.growsize;
+	growsize = std::isfinite(args.growsize) && args.growsize > 1 ? args.growsize : 1;
 	improve_Metric = 3;
 	maxfliptime = 10000;
 	if (args.size <= 0)
@@ -176,7 +176,7 @@ int DT::dt_init(Mesh &mesh, Args &args)
 		meshLogger->info("constrain: {}", args.constrain);
 		if (args.refine == 1)
 			meshLogger->info("refine: {} size={} minEdge={} maxEdge={} growsize={}",
-							 args.refine, args.size, args.minEdge, args.maxEdge, args.growsize);
+							 args.refine, args.size, args.minEdge, args.maxEdge, growsize);
 		else
 			meshLogger->info("refine: {}", args.refine);
 		meshLogger->info("nthread: {} (requested={}, initial={})", num_threads,
@@ -1255,15 +1255,15 @@ int DT::MeshRefine(Args &args)
 		if (infolevel > 0)
 			meshLogger->debug("Size function control!");
 	}
-	else if (args.growsize != -1)
+	else if (growsize > 1)
 	{ // use Boundary transition control
 		if (infolevel > 0)
-			meshLogger->debug("Edge grow ratio control: {}", args.growsize);
+			meshLogger->debug("Local size growth limit: {}", growsize);
 	}
 	else
 	{
 		if (infolevel > 0)
-			meshLogger->debug("Uniform Size control: {}", args.size);
+			meshLogger->debug("Boundary size interpolation, spacing factor: {}", args.size);
 	}
 	if (minEdge != -1)
 	{
@@ -8388,66 +8388,45 @@ void DT::buildspace(Mesh &mesh, Args &args)
 	return;
 }
 
-/*
- * Version gravity
- * input i : Elems id
- * output -1:don't need add point
- * output else :new point id
- */
-// Compatibility helper: direct callers retain the original element-bit contract.
-// MeshRefine uses an explicit call-local rejection map instead.
+// Shared by serial insertion and parallel planning. Reads only the source tet.
+// A long initial edge must not amplify the boundary size by many layers at once.
+bool DT::refineCandidateSize(int tet, double spacing, double *point, double &space, double lowerBound)
+{
+	calBarycenter(tet, point);
+	const int *vertices = Elems[tet].form;
+	double lengths[4];
+	space = 0;
+	for (int j = 0; j < 4; ++j)
+	{
+		Node &node = Nodes[vertices[j]];
+		const double d = lengths[j] = distance(point, node.pt);
+		const double h = node.space;
+		if (d < lowerBound && d < spacing * h)
+			return false;
+		// g=1 interpolates the four sizes. Each source contributes at most g*h.
+		space += h + (growsize - 1) * std::min(d, h);
+	}
+	space *= 0.25;
+	if (maxEdge > 0)
+		space = std::min(maxEdge, space);
+	if (minEdge > 0)
+		space = std::max(minEdge, space);
+
+	for (int j = 0; j < 4; ++j)
+		if (lengths[j] < spacing * space && lengths[j] < spacing * Nodes[vertices[j]].space)
+			return false;
+	return true;
+}
+
 int DT::createRefineCandidate(int i, Args &args, bool &rejected)
 {
-	int j;
-	double pnt[3] = {0}, dp = 0, dt[4] = {0}, SizeAlpha = args.size;
-
-	if (isDelEle(i))
+	if (rejected || isDelEle(i))
 		return -1;
-	if (rejected)
-		return -1;
-
-	// get barycenter of this tet
-	calBarycenter(i, pnt);
-
-	for (j = 0; j < 4; j++)
+	double point[3], space;
+	if (!refineCandidateSize(i, args.size, point, space))
 	{
-		dt[j] = distance(pnt, Nodes[Elems[i].form[j]].pt);
-		dp += Nodes[Elems[i].form[j]].space + dt[j] * (growsize - 1);
-	}
-	dp /= 4.0;
-
-	// dp=dbl_+max;
-	// for (j = 0; j < 4; j++) {
-	//	dt[j] = distance(pnt, Nodes[Elems[i].form[j]].pt);
-	//	dp = std::min(dp, Nodes[Elems[i].form[j]].space + dt[j] * (growsize - 1));
-	// }
-
-	if (maxEdge != -1)
-	{
-		dp = std::min(maxEdge, dp);
-	}
-
-	if (minEdge != -1)
-	{
-		dp = std::max(minEdge, dp);
-	}
-
-	// Determine whether to insert this point
-	for (j = 0; j < 4; j++)
-	{
-		if (dt[j] < SizeAlpha * dp && dt[j] < SizeAlpha * Nodes[Elems[i].form[j]].space)
-			break;
-	}
-
-	if (j == 4)
-	{ // this point allow to insert
-		int newN = addNode(pnt[0], pnt[1], pnt[2], dp);
-		return newN;
-	}
-	else
-	{
-		// set this tet has don't need check
 		rejected = true;
+		return -1;
 	}
-	return -1; // create new point fail
+	return addNode(point[0], point[1], point[2], space);
 }

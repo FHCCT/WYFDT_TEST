@@ -1285,30 +1285,370 @@ int DT::MeshRefine(Args &args)
 	}
 	else
 	{
+		// Every refinement candidate is a barycenter of an existing tet, so all
+		// queries stay inside the bounding box of the current live vertices.
+		double boxMin[3] = {DBL_MAX, DBL_MAX, DBL_MAX};
+		double boxMax[3] = {-DBL_MAX, -DBL_MAX, -DBL_MAX};
+		for (int n = 0; n < static_cast<int>(Nodes.size()); ++n)
+		{
+			if (isDelNod(n) || n == ghost)
+				continue;
+			for (int axis = 0; axis < 3; ++axis)
+			{
+				boxMin[axis] = std::min(boxMin[axis], Nodes[n].pt[axis]);
+				boxMax[axis] = std::max(boxMax[axis], Nodes[n].pt[axis]);
+			}
+		}
+		dt::GEOM_FUNC::PredicateFilterScope predicateFilter(boxMin, boxMax);
+
+		// BndTri never changes during volume refinement; bitmap filters interior faces in O(1).
+		std::vector<uint8_t> boundaryNodes(Nodes.size(), 0);
+		{
+			const auto end = BndTri.end();
+			for (auto face = BndTri.begin(); face != end; face = BndTri.next(face))
+			{
+				for (int node : {face.n1, face.n2, face.n3})
+				{
+					if (node < 0)
+						continue;
+					if (static_cast<size_t>(node) >= boundaryNodes.size())
+						boundaryNodes.resize(static_cast<size_t>(node) + 1, 0);
+					boundaryNodes[node] = 1;
+				}
+			}
+		}
+
+		BWPlan refinePlan;
+		size_t tetCap = std::max<size_t>(Elems.size() * 2, 1024);
+		size_t nodeCap = std::max<size_t>(Nodes.size() * 2, 1024);
+		refinePlan.tetInfo.index(tetCap);
+		refinePlan.nodeInfo.index(nodeCap);
+		std::vector<int> refineSlots;
+
+		BWRequest request;
+		request.info = 2;
+		request.initShell = initBWshell;
+		request.acceptance = bwAcceptance;
+		request.trackAccess = false;
+		request.collectLockNodes = false;
+		request.boundaryNodes = &boundaryNodes;
+		request.seeds.resize(1);
+
 		int loop = 0;
 		std::vector<uint8_t> rejected(Elems.size(), 0);
+		const bool anisotropic = !AniSol.empty();
+		const bool useOffCenter = (args.optlevel == 99 && !anisotropic && !args.sizingFunc && growsize >= 1.0);
+
+		auto isBndTriFast = [&](int a, int b, int c) {
+			if (static_cast<size_t>(a) >= boundaryNodes.size() || !boundaryNodes[a] ||
+				static_cast<size_t>(b) >= boundaryNodes.size() || !boundaryNodes[b] ||
+				static_cast<size_t>(c) >= boundaryNodes.size() || !boundaryNodes[c])
+				return false;
+			return isBndTri(a, b, c);
+		};
+
+		// Evaluate spacing at an arbitrary point located inside `locTet` using
+		// barycentric interpolation of the growsize-bounded vertex sizes.
+		auto evalPointSizeInTet = [&](int locTet, const double pt[3], double &outSpace) -> bool {
+			const int *v = Elems[locTet].form;
+			double d[4];
+			double w[4] = {0.25, 0.25, 0.25, 0.25};
+			double wsum = 0.0;
+			for (int f = 0; f < 4; ++f)
+			{
+				int ia, ib, ic, id;
+				DNC(f, ia, ib, ic, id);
+				const double o = dt::GEOM_FUNC::orient3d(
+					Nodes[v[ib]].pt, Nodes[v[ic]].pt, Nodes[v[id]].pt, const_cast<double *>(pt));
+				w[f] = o > 0.0 ? o : 0.0;
+				wsum += w[f];
+			}
+			if (wsum > 0.0)
+			{
+				const double inv = 1.0 / wsum;
+				for (int f = 0; f < 4; ++f)
+					w[f] *= inv;
+			}
+			else
+			{
+				for (int f = 0; f < 4; ++f)
+					w[f] = 0.25;
+			}
+			outSpace = 0.0;
+			for (int j = 0; j < 4; ++j)
+			{
+				Node &node = Nodes[v[j]];
+				d[j] = distance(const_cast<double *>(pt), node.pt);
+				const double h = node.space;
+				outSpace += w[j] * (h + (growsize - 1.0) * std::min(d[j], h));
+			}
+			if (maxEdge > 0)
+				outSpace = std::min(maxEdge, outSpace);
+			if (minEdge > 0)
+				outSpace = std::max(minEdge, outSpace);
+			for (int j = 0; j < 4; ++j)
+			{
+				if (d[j] < args.size * outSpace && d[j] < args.size * Nodes[v[j]].space)
+					return false;
+			}
+			return true;
+		};
+
+		// Walk from `startTet` toward `pt` without ever crossing a boundary triangle or changing region.
+		auto locateSafeInDomain = [&](int startTet, const double pt[3]) -> int {
+			int cur = startTet;
+			int prev = -1;
+			const int targetGeo = Elems[startTet].geo;
+			for (int step = 0; step < 16; ++step)
+			{
+				int nextFace = -1;
+				double mostNeg = 0.0;
+				for (int f = 0; f < 4; ++f)
+				{
+					const int nb = getNeig(cur, f);
+					if (nb == prev)
+						continue;
+					int ia, ib, ic, id;
+					DNC(f, ia, ib, ic, id);
+					const int b = Elems[cur].form[ib], c = Elems[cur].form[ic], d = Elems[cur].form[id];
+					const double ori = dt::GEOM_FUNC::orient3d(
+						Nodes[b].pt, Nodes[c].pt, Nodes[d].pt, const_cast<double *>(pt));
+					if (ori < mostNeg)
+					{
+						mostNeg = ori;
+						nextFace = f;
+					}
+				}
+				if (nextFace == -1)
+					return cur;
+				int ia, ib, ic, id;
+				DNC(nextFace, ia, ib, ic, id);
+				if (isBndTriFast(Elems[cur].form[ib], Elems[cur].form[ic], Elems[cur].form[id]))
+					return -1;
+				const int nb = getNeig(cur, nextFace);
+				if (nb < 0 || nb >= static_cast<int>(Elems.size()) || isDelEle(nb) ||
+					isvirtualtet(nb) || ishulltet(nb) || Elems[nb].geo != targetGeo)
+					return -1;
+				prev = cur;
+				cur = nb;
+			}
+			return -1;
+		};
+
+		// Ungor-style 3D circumcenter / off-center candidate above the smallest-circumradius face.
+		auto buildOffCenterCandidate = [&](int tet, double outPt[3], double &outSpace, int &outSeed) -> bool {
+			const int *v = Elems[tet].form;
+			const double *p[4] = {Nodes[v[0]].pt, Nodes[v[1]].pt, Nodes[v[2]].pt, Nodes[v[3]].pt};
+			double minH = std::min({Nodes[v[0]].space, Nodes[v[1]].space, Nodes[v[2]].space, Nodes[v[3]].space});
+			auto sub = [](const double *a, const double *b, double r[3]) {
+				r[0] = a[0] - b[0]; r[1] = a[1] - b[1]; r[2] = a[2] - b[2];
+			};
+			auto dot3 = [](const double a[3], const double b[3]) {
+				return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+			};
+			auto cross3 = [](const double a[3], const double b[3], double r[3]) {
+				r[0] = a[1] * b[2] - a[2] * b[1];
+				r[1] = a[2] * b[0] - a[0] * b[2];
+				r[2] = a[0] * b[1] - a[1] * b[0];
+			};
+			double ab[3], ac[3], ad[3], bc[3], bd[3], cd[3];
+			sub(p[1], p[0], ab); sub(p[2], p[0], ac); sub(p[3], p[0], ad);
+			sub(p[2], p[1], bc); sub(p[3], p[1], bd); sub(p[3], p[2], cd);
+			const double ab2 = dot3(ab, ab), ac2 = dot3(ac, ac), ad2 = dot3(ad, ad);
+			const double maxE2 = std::max({ab2, ac2, ad2, dot3(bc, bc), dot3(bd, bd), dot3(cd, cd)});
+			const double minThresh = args.size * minH;
+			// Quick rejection: if max edge is well below spacing, no point inside/near tet can pass.
+			if (maxE2 < 0.64 * minThresh * minThresh)
+				return false;
+
+			double cx[3], cy[3], cz[3];
+			cross3(ab, ac, cx); // ab x ac
+			cross3(ad, ab, cy); // ad x ab
+			cross3(ac, ad, cz); // ac x ad
+			const double v6 = dot3(ab, cz); // ab . (ac x ad)
+			if (!(std::fabs(v6) > 1e-18 * maxE2 * std::sqrt(maxE2)))
+				return false;
+
+			const double inv2v = 0.5 / v6;
+			double cc[3];
+			for (int k = 0; k < 3; ++k)
+				cc[k] = p[0][k] + (ad2 * cx[k] + ac2 * cy[k] + ab2 * cz[k]) * inv2v;
+
+			// Find the face with smallest circumradius (well-shaped front face).
+			int bestF = -1;
+			double bestRF2 = DBL_MAX;
+			double bestCF[3] = {0, 0, 0}, bestN[3] = {0, 0, 0};
+			bool bestObtuse = false;
+			double bestHF = 0.0;
+			for (int f = 0; f < 4; ++f)
+			{
+				int ia, ib, ic, id;
+				DNC(f, ia, ib, ic, id);
+				const double *pu = p[ib], *pv = p[ic], *pw = p[id], *po = p[ia];
+				double eu[3], ev[3], ew[3], nf[3];
+				sub(pv, pu, eu); sub(pw, pu, ev); sub(pw, pv, ew);
+				cross3(eu, ev, nf);
+				const double nf2 = dot3(nf, nf);
+				if (!(nf2 > 1e-24 * maxE2 * maxE2))
+					continue;
+				const double eu2 = dot3(eu, eu), ev2 = dot3(ev, ev);
+				double t1[3], t2[3], cfRel[3];
+				cross3(nf, eu, t1);
+				cross3(ev, nf, t2);
+				const double inv2nf = 0.5 / nf2;
+				for (int k = 0; k < 3; ++k)
+					cfRel[k] = (ev2 * t1[k] + eu2 * t2[k]) * inv2nf;
+				const double rF2 = dot3(cfRel, cfRel);
+				if (rF2 < bestRF2)
+				{
+					bestRF2 = rF2;
+					bestF = f;
+					for (int k = 0; k < 3; ++k)
+						bestCF[k] = pu[k] + cfRel[k];
+					const double invNf = 1.0 / std::sqrt(nf2);
+					double toOpp[3];
+					sub(po, pu, toOpp);
+					const double sgn = dot3(nf, toOpp) >= 0.0 ? invNf : -invNf;
+					for (int k = 0; k < 3; ++k)
+						bestN[k] = nf[k] * sgn;
+					bestObtuse = (dot3(eu, ev) <= 0.0 || dot3(eu, ew) >= 0.0 || dot3(ev, ew) <= 0.0);
+					bestHF = (Nodes[v[ib]].space + Nodes[v[ic]].space + Nodes[v[id]].space) / 3.0;
+				}
+			}
+			if (bestF < 0 || !std::isfinite(bestRF2))
+				return false;
+
+			double cMinusCF[3];
+			sub(cc, bestCF, cMinusCF);
+			const double dC = dot3(cMinusCF, bestN);
+			if (!(dC > 0.0) || !std::isfinite(dC))
+				return false;
+
+			const double rF = std::sqrt(bestRF2);
+			double hTarget = bestHF * growsize;
+			if (maxEdge > 0) hTarget = std::min(maxEdge, hTarget);
+			if (minEdge > 0) hTarget = std::max(minEdge, hTarget);
+			const double L_off = std::max(1.7320508075688772 * rF, 1.02 * args.size * hTarget);
+			const double t_off = std::sqrt(std::max(0.0, L_off * L_off - bestRF2));
+
+			double cand[3];
+			if (!bestObtuse && dC <= t_off)
+			{
+				cand[0] = cc[0]; cand[1] = cc[1]; cand[2] = cc[2];
+			}
+			else
+			{
+				double basePt[3];
+				if (!bestObtuse)
+				{
+					basePt[0] = bestCF[0]; basePt[1] = bestCF[1]; basePt[2] = bestCF[2];
+				}
+				else
+				{
+					int ia, ib, ic, id;
+					DNC(bestF, ia, ib, ic, id);
+					for (int k = 0; k < 3; ++k)
+						basePt[k] = (p[ib][k] + p[ic][k] + p[id][k]) / 3.0;
+				}
+				const double hStep = bestObtuse ? std::min(t_off, 0.82 * hTarget) : t_off;
+				for (int k = 0; k < 3; ++k)
+					cand[k] = basePt[k] + hStep * bestN[k];
+			}
+			if (!std::isfinite(cand[0]) || !std::isfinite(cand[1]) || !std::isfinite(cand[2]))
+				return false;
+
+			const int locTet = locateSafeInDomain(tet, cand);
+			if (locTet < 0)
+				return false;
+			if (!evalPointSizeInTet(locTet, cand, outSpace))
+				return false;
+			outPt[0] = cand[0]; outPt[1] = cand[1]; outPt[2] = cand[2];
+			outSeed = locTet;
+			return true;
+		};
+
 		while (1)
 		{
 			int success = 0;
-			int n = Elems.size();
+			int n = static_cast<int>(Elems.size());
 			for (int i = 0; i < n; i++)
 			{
-				if (isDelEle(i) || isvirtualtet(i) || ishulltet(i))
+				if (rejected[i] || isDelEle(i) || isvirtualtet(i) || ishulltet(i))
 					continue;
-				bool wasRejected = rejected[i] != 0;
-				int iNod = createRefineCandidate(i, args, wasRejected);
-				rejected[i] = wasRejected;
-				if (iNod == -1)
-					continue; // don't need add point
-
-				std::vector<int> tempS = {i};
-
-				if (BW_insert_vertex(iNod, tempS, 2) == 1)
+				int seedTet = i;
+				bool usedOffCenter = false;
+				if (useOffCenter)
 				{
+					if (buildOffCenterCandidate(i, request.point.data(), request.space, seedTet))
+					{
+						usedOffCenter = true;
+					}
+					else if (!refineCandidateSize(i, args.size, request.point.data(), request.space))
+					{
+						rejected[i] = 1;
+						continue;
+					}
+				}
+				else if (!refineCandidateSize(i, args.size, request.point.data(), request.space))
+				{
+					rejected[i] = 1;
+					continue;
+				}
+				int iNod = -1;
+				if (anisotropic || !Nvacancy.empty())
+				{
+					iNod = addNode(request.point[0], request.point[1], request.point[2], request.space);
+					if (anisotropic)
+					{
+						request.anisotropic = true;
+						request.metric = AniSol[iNod];
+					}
+					request.boundary = isbndpnt(iNod);
+				}
+				else
+				{
+					request.anisotropic = false;
+					request.boundary = false;
+				}
+				request.node = iNod;
+				request.seeds[0] = seedTet;
+
+				if (Elems.size() > tetCap)
+				{
+					tetCap = std::max(Elems.size() * 2, tetCap * 2);
+					refinePlan.tetInfo.index(tetCap);
+				}
+				if (Nodes.size() > nodeCap)
+				{
+					nodeCap = std::max(Nodes.size() * 2, nodeCap * 2);
+					refinePlan.nodeInfo.index(nodeCap);
+				}
+
+				BWStatus planStatus = planBW(*this, request, refinePlan);
+				if (planStatus != BWStatus::Ready && usedOffCenter)
+				{
+					// Fallback to barycenter only if the source tet still fails size check on its own.
+					if (refineCandidateSize(i, args.size, request.point.data(), request.space))
+					{
+						request.seeds[0] = i;
+						planStatus = planBW(*this, request, refinePlan);
+					}
+				}
+
+				if (planStatus == BWStatus::Ready)
+				{
+					if (iNod < 0)
+						iNod = addNode(request.point[0], request.point[1], request.point[2], request.space);
+					refineSlots.clear();
+					refineSlots.reserve(refinePlan.faces.size());
+					for (size_t fi = 0; fi < refinePlan.faces.size(); ++fi)
+						refineSlots.push_back(addElem());
+					commitBW(*this, refinePlan, iNod, refineSlots);
+					finishBW(*this, refinePlan, -1);
 
 					success++;
 					rejected.resize(Elems.size(), 0);
-					for (int t : serialBW.plan.newElements)
+					for (int t : refinePlan.newElements)
 						rejected[t] = 0;
 					updateSize(iNod, args);
 					if (infolevel >= 2)
@@ -1322,7 +1662,8 @@ int DT::MeshRefine(Args &args)
 				else
 				{
 					rejected[i] = 1;
-					DelNod(iNod);
+					if (iNod >= 0)
+						DelNod(iNod);
 				}
 			}
 			//
@@ -5680,7 +6021,8 @@ int DT::removeface(std::vector<int> &oldtet, int ia, int info, int thread_n)
 								orthogonalOppositeVertex(oldtet[1], isNod_in_Tet(d, oldtet[1])), pd, pd,
 								orthogonalOppositeVertex(oldtet[0], id));
 			}
-			if (q1 < minq || q2 < minq || q3 < minq)
+			if (q1 < minq || q2 < minq || q3 < minq ||
+                (improve_Metric == VOLUME_SKEWNESS_METRIC && std::min({q1,q2,q3}) <= minq + 1e-15))
 			{
 				if (thread_n != -1)
 					clearOccupying(Nodes[e].occupying, thread_n);
@@ -6920,7 +7262,7 @@ bool DT::flipintersectcheck(int fliptype, int a, int b, int c, int d, int e)
 /* Transport dt's Nodes and Elems to mesh*/
 int DT::outMesh(Mesh &mesh, Args &args)
 {
-	if (args.optlevel > 0 && infolevel > 0)
+	if (args.optlevel > 0 && args.optlevel != 99 && infolevel > 0)
 		reportBoundaryTetQuality(args.optanglestrict);
 	MeshStageLog stageLog(*this, "Export mesh", 1);
 	int k = 0;

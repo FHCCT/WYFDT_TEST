@@ -3,6 +3,7 @@
 #include "dt_refinement_guard.h"
 #include "dt_geometry_guard.h"
 #include <deque>
+#include <tuple>
 #include <exception>
 #include <limits>
 #include <stdexcept>
@@ -10,6 +11,15 @@
 
 
 namespace {
+// SmallVector (MEMORY_POOL) has no copy constructor.
+template<class Array>
+Array copyMeshArray(const Array& src) {
+    Array dst;
+    dst.reserve(src.size());
+    for (size_t i = 0; i < src.size(); ++i) dst.push_back(src[i]);
+    return dst;
+}
+
 int optPlanarDegree = 8; // Internal tuning; <=0 disables the planar insertion sweep.
 constexpr size_t maxQualityCandidates = 200000; // Per-round quantile budget; equal-quality ties are retained.
 constexpr double boundarySurfaceAngleAllowance = 0.1; // degrees, quality-driven mode only
@@ -54,6 +64,7 @@ bool hasValidCollapseLink(DT& mesh, int a, int b, const std::vector<int>& starA,
 *  13:CPT
 *  14:ODT
 *  15:UVAT
+*  99:Volume skewness above 0.9 only
 */
 int DT::MeshImprove(Args& args) {
     infolevel = std::max(0, std::min(2, args.infolevel));
@@ -72,7 +83,10 @@ int DT::MeshImprove(Args& args) {
 		//Traditional boundary constrain optimization
 		TraditionalOptPass(args);
 	}
-	else if (args.optlevel == 5) {
+	else if (args.optlevel == 99) {
+        VolumeSkewnessOptPass(args);
+    }
+    else if (args.optlevel == 5) {
         // Orthogonal quality; boundary motion still follows args.constrain.
 		OrthogonalityOptPass(args);
 	}
@@ -121,8 +135,9 @@ int DT::improve_init(Args& args) {
     boundaryAngleRejects.clear();
     boundaryRegionChecks = BoundaryRegionChecks{};
     boundaryQualityTried.clear(); boundaryQualityMetric = -1;
-    topologyRepairEnabled = args.optlevel > 1; topologyRepairDeferred = false;
-    topologyRemeshTrialBudget = topologyRepairEnabled ? std::max<size_t>(8, livePoints / 1000) : 0;
+    topologyRepairEnabled = args.optlevel > 1 && args.optlevel != 99; topologyRepairDeferred = false;
+    topologyRemeshTrialBudget = topologyRepairEnabled ? std::max<size_t>(8, livePoints / 1000)
+        : (args.optlevel == 99 ? std::max<size_t>(128, livePoints / 200) : 0);
     topologyInteriorPointBudget = livePoints / 400;
     topologyInteriorSearchBudget = 6 * topologyInteriorPointBudget;
     topologyInteriorSmoothBudget = 2 * topologyInteriorPointBudget;
@@ -156,6 +171,654 @@ int DT::improve_init(Args& args) {
 	}
 
 	return 1;
+}
+
+bool DT::isBetterSkewQuality(const SkewQuality& before, const SkewQuality& after) {
+    if (!after.valid || after.total == 0) return false;
+    if (!before.valid) return true;
+    if (after.nExtreme > before.nExtreme) return false;
+    if (after.nBad < before.nBad) {
+        const double worstCap = before.worst >= 0.985
+            ? before.worst + 1e-12
+            : std::min(0.985, before.worst + 0.02);
+        return after.worst <= worstCap;
+    }
+    if (after.nBad > before.nBad) return false;
+    if (after.nExtreme < before.nExtreme) return after.worst <= before.worst + 1e-12;
+    if (after.worst > before.worst + 1e-12) return false;
+    if (after.n95 < before.n95 && after.excessEnergy <= before.excessEnergy + 1e-14) return true;
+    if (after.n95 > before.n95) return false;
+    if (after.worst < before.worst - 1e-7 && after.excessEnergy <= before.excessEnergy + 1e-12) return true;
+    if (after.excessEnergy < before.excessEnergy - 1e-12 * std::max(1.0, before.excessEnergy)) return true;
+    return false;
+}
+
+bool DT::isPreferredSkewCandidate(const SkewQuality& best, const SkewQuality& candidate) {
+    if (!candidate.valid || candidate.total == 0) return false;
+    if (!best.valid || best.total == 0) return true;
+    if (candidate.nExtreme != best.nExtreme) return candidate.nExtreme < best.nExtreme;
+    if (candidate.nBad != best.nBad) return candidate.nBad < best.nBad;
+    if (candidate.n95 != best.n95) return candidate.n95 < best.n95;
+    if (std::abs(candidate.worst - best.worst) > 1e-7) return candidate.worst < best.worst;
+    const double energyTol = 1e-12 * std::max(1.0, best.excessEnergy);
+    if (std::abs(candidate.excessEnergy - best.excessEnergy) > energyTol)
+        return candidate.excessEnergy < best.excessEnergy;
+    return candidate.average() < best.average() - 1e-12;
+}
+
+DT::SkewQuality DT::measureSkewQuality(const std::vector<int>* subset) const {
+    SkewQuality q;
+    auto addCell = [&](int t) {
+        if (t < 0 || t >= static_cast<int>(Elems.size())) return;
+        if (Elems[t].info < 0 || Elems[t].geo == virtualID) return;
+        if (ghost != -1 && (Elems[t].form[0] == ghost || Elems[t].form[1] == ghost ||
+            Elems[t].form[2] == ghost || Elems[t].form[3] == ghost)) return;
+        q.addQualityValue(Elems[t].q);
+    };
+    if (subset) {
+        for (int t : *subset) addCell(t);
+    } else {
+        for (int t = 0; t < static_cast<int>(Elems.size()); ++t) addCell(t);
+    }
+    return q;
+}
+
+namespace {
+struct SkewMeshSnapshot {
+#ifdef MEMORY_POOL
+    SmallVector<Node> nodes;
+    SmallVector<Elem> elems;
+#else
+    std::vector<Node> nodes;
+    std::vector<Elem> elems;
+#endif
+    std::queue<int> nVacancy;
+    std::queue<int> eVacancy;
+    std::array<std::queue<int>, 128> eVacancyThread;
+    std::unordered_map<int, int> geoNum;
+    size_t qualityEdgeCollapses = 0;
+    size_t interiorRescued = 0;
+    size_t interiorPointBudget = 0;
+    size_t interiorSearchBudget = 0;
+    size_t interiorSmoothBudget = 0;
+    size_t interiorCellBudget = 0;
+    size_t remeshTrialBudget = 0;
+    int tempFlipTime = 0;
+    std::vector<std::array<int, 3>> flipRecall;
+    std::vector<DT::SusIdleState> idleStates;
+    DT::SkewQuality quality;
+    bool valid = false;
+
+    void capture(const DT& mesh, const DT::SkewQuality& q) {
+        nodes = copyMeshArray(mesh.Nodes);
+        elems = copyMeshArray(mesh.Elems);
+        nVacancy = mesh.Nvacancy;
+        eVacancy = mesh.Evacancy;
+        for (size_t i = 0; i < 128; ++i) eVacancyThread[i] = mesh.Evacancy_thread[i];
+        geoNum = mesh.GeoNum;
+        qualityEdgeCollapses = mesh.qualityEdgeCollapses;
+        interiorRescued = mesh.topologyInteriorRescued;
+        interiorPointBudget = mesh.topologyInteriorPointBudget;
+        interiorSearchBudget = mesh.topologyInteriorSearchBudget;
+        interiorSmoothBudget = mesh.topologyInteriorSmoothBudget;
+        interiorCellBudget = mesh.topologyInteriorCellBudget;
+        remeshTrialBudget = mesh.topologyRemeshTrialBudget;
+        tempFlipTime = mesh.tempfliptime;
+        flipRecall = mesh.flipnmRecll;
+        idleStates = mesh.susIdleStates;
+        quality = q;
+        valid = true;
+    }
+
+    void restoreTo(DT& mesh, bool consume = false) {
+        if (!valid) return;
+        mesh.Nodes = consume ? std::move(nodes) : copyMeshArray(nodes);
+        mesh.Elems = consume ? std::move(elems) : copyMeshArray(elems);
+        mesh.Nvacancy = nVacancy;
+        mesh.Evacancy = eVacancy;
+        for (size_t i = 0; i < 128; ++i) mesh.Evacancy_thread[i] = eVacancyThread[i];
+        mesh.GeoNum = geoNum;
+        mesh.qualityEdgeCollapses = qualityEdgeCollapses;
+        mesh.topologyInteriorRescued = interiorRescued;
+        mesh.topologyInteriorPointBudget = interiorPointBudget;
+        mesh.topologyInteriorSearchBudget = interiorSearchBudget;
+        mesh.topologyInteriorSmoothBudget = interiorSmoothBudget;
+        mesh.topologyInteriorCellBudget = interiorCellBudget;
+        mesh.topologyRemeshTrialBudget = remeshTrialBudget;
+        mesh.tempfliptime = tempFlipTime;
+        mesh.flipnmRecll = flipRecall;
+        mesh.susIdleStates = idleStates;
+        if (consume) valid = false;
+    }
+};
+}
+
+int DT::VolumeSkewnessOptPass(Args& args) {
+    improve_Metric = VOLUME_SKEWNESS_METRIC;
+    minVolume_bw = 1e-16;
+    skewProtectedNodes.clear();
+    const double improve_goal = skewnessLimit();
+    auto logRound = [&](int round, const SkewQuality& q, const SkewRoundStats& stats, double elapsedSec) {
+        if (infolevel <= 0) return;
+        meshLogger->info(
+            "Volume Skewness round {}: count(>{})={}/{} (>0.95={}, >0.99={}) worst={:.15g} avg={:.9f} "
+            "energy={:.6e} insert={}/{} localOpt=+{}/-{} time={:.3f}s",
+            round, improve_goal, q.nBad, q.total, q.n95, q.nExtreme, q.worst, q.average(),
+            q.excessEnergy, stats.insertSuccess, stats.insertAttempts,
+            stats.localOptAccepted, stats.localOptRejected, elapsedSec);
+    };
+
+    auto isGeometricallyLocked = [&](int t) -> bool {
+        const auto& v = Elems[t].form;
+        int nBndFaces = 0;
+        for (int f = 0; f < 4; ++f) {
+            int fv[3], k = 0;
+            for (int j = 0; j < 4; ++j) if (j != f) fv[k++] = v[j];
+            if (!isBndTri(fv[0], fv[1], fv[2])) continue;
+            ++nBndFaces;
+            const double* p0 = Nodes[fv[0]].pt;
+            const double* p1 = Nodes[fv[1]].pt;
+            const double* p2 = Nodes[fv[2]].pt;
+            double e01[3], e02[3], e12[3], n[3];
+            for (int a = 0; a < 3; ++a) {
+                e01[a] = p1[a] - p0[a];
+                e02[a] = p2[a] - p0[a];
+                e12[a] = p2[a] - p1[a];
+            }
+            n[0] = e01[1] * e02[2] - e01[2] * e02[1];
+            n[1] = e01[2] * e02[0] - e01[0] * e02[2];
+            n[2] = e01[0] * e02[1] - e01[1] * e02[0];
+            const double area = 0.5 * std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+            const double a2 = e01[0] * e01[0] + e01[1] * e01[1] + e01[2] * e01[2];
+            const double b2 = e02[0] * e02[0] + e02[1] * e02[1] + e02[2] * e02[2];
+            const double c2 = e12[0] * e12[0] + e12[1] * e12[1] + e12[2] * e12[2];
+            if (area <= 0) return true;
+            const double r2 = a2 * b2 * c2 / (16.0 * area * area);
+            const double qFace = area / (0.75 * std::sqrt(3.0) * r2);
+            if (exceedsSkewnessLimit(qFace + 1e-9) && qFace - Elems[t].q < 0.015) return true;
+        }
+        return nBndFaces >= 4;
+    };
+
+    // Active-set cleanup operates directly on surviving bad cells and their movable
+    // interior vertices, avoiding repeated full-mesh scans/allocations once nBad is small.
+    auto runActiveBadCleanup = [&](int maxPasses, int minSmoothToContinue = 1) {
+        const auto savedPointBudget = topologyInteriorPointBudget;
+        topologyInteriorPointBudget = 0;
+        for (int pass = 0; pass < maxPasses; ++pass) {
+            std::vector<TopologyCandidate> badCands;
+            for (int t = 0; t < static_cast<int>(Elems.size()); ++t) {
+                if (isDelEle(t) || isvirtualtet(t) || ishulltet(t)) continue;
+                if (!exceedsSkewnessLimit(Elems[t].q)) continue;
+                if (isGeometricallyLocked(t)) continue;
+                badCands.push_back(topologyCandidate(t));
+            }
+            if (badCands.empty()) break;
+            std::stable_sort(badCands.begin(), badCands.end(), [&](const TopologyCandidate& a, const TopologyCandidate& b) {
+                return Elems[a.tet].q < Elems[b.tet].q;
+            });
+            int topoOps = 0;
+            for (auto cand : badCands) {
+                if (!topologyCandidateCurrent(cand)) continue;
+                if (!exceedsSkewnessLimit(Elems[cand.tet].q)) continue;
+                int t = cand.tet;
+                if (removebadtet(t, -1) > 0) { ++topoOps; continue; }
+                if (topologyCandidateCurrent(cand) && exceedsSkewnessLimit(Elems[cand.tet].q) &&
+                    collapsePoorTetShortEdge(cand.tet, 0) > 0) { ++topoOps; }
+            }
+            // Collect movable interior vertices incident to remaining unlocked bad tets.
+            std::unordered_map<int, double> nodeWorst;
+            for (int t = 0; t < static_cast<int>(Elems.size()); ++t) {
+                if (isDelEle(t) || isvirtualtet(t) || ishulltet(t)) continue;
+                if (!exceedsSkewnessLimit(Elems[t].q)) continue;
+                if (isGeometricallyLocked(t)) continue;
+                for (int v : Elems[t].form) {
+                    if (v < 0 || v >= static_cast<int>(Nodes.size()) || v == ghost ||
+                        isDelNod(v) || isbndpnt(v) || lockV.count(v) || periodic_P.count(v)) continue;
+                    auto it = nodeWorst.find(v);
+                    if (it == nodeWorst.end() || Elems[t].q < it->second) nodeWorst[v] = Elems[t].q;
+                }
+            }
+            std::vector<std::pair<double, int>> movable;
+            movable.reserve(nodeWorst.size());
+            for (const auto& kv : nodeWorst) movable.push_back({kv.second, kv.first});
+            std::sort(movable.begin(), movable.end());
+            int smoothOps = 0;
+            for (const auto& entry : movable) {
+                if (smoothInteriorPoint(entry.second) > 0) ++smoothOps;
+            }
+            if (topoOps == 0 && smoothOps < minSmoothToContinue) break;
+        }
+        topologyInteriorPointBudget = savedPointBudget;
+    };
+
+    auto clusterSignature = [&](const std::vector<int>& cluster) -> uint64_t {
+        uint64_t h = 14695981039346656037ULL;
+        auto mix = [&](uint64_t v) {
+            h ^= v;
+            h *= 1099511628211ULL;
+        };
+        std::vector<std::array<int, 4>> tkeys;
+        std::set<int> verts;
+        for (int t : cluster) {
+            if (t < 0 || t >= static_cast<int>(Elems.size()) || isDelEle(t)) continue;
+            std::array<int, 4> k{{Elems[t].form[0], Elems[t].form[1], Elems[t].form[2], Elems[t].form[3]}};
+            std::sort(k.begin(), k.end());
+            tkeys.push_back(k);
+            for (int v : k) verts.insert(v);
+            for (int f = 0; f < 4; ++f) {
+                const int nb = getNeig(t, f);
+                if (nb >= 0 && nb < static_cast<int>(Elems.size()) && !isDelEle(nb) && !isvirtualtet(nb) && !ishulltet(nb)) {
+                    for (int nv : Elems[nb].form) verts.insert(nv);
+                }
+            }
+        }
+        std::sort(tkeys.begin(), tkeys.end());
+        for (const auto& k : tkeys) for (int v : k) mix(static_cast<uint64_t>(v + 1));
+        for (int v : verts) {
+            mix(static_cast<uint64_t>(v + 1));
+            for (int axis = 0; axis < 3; ++axis) {
+                uint64_t bits = 0;
+                const double val = Nodes[v].pt[axis];
+                std::memcpy(&bits, &val, sizeof(bits));
+                mix(bits);
+            }
+        }
+        return h;
+    };
+
+    // Translation/permutation-invariant fingerprint of a cluster and its two tet rings.
+    // Congruent neighbourhoods (e.g. repeated sharp-edge wedge segments) fail identically.
+    auto shapeSignature = [&](const std::vector<int>& cluster) -> uint64_t {
+        auto physicalTet = [&](int t) {
+            return t >= 0 && t < static_cast<int>(Elems.size()) && !isDelEle(t) &&
+                !isvirtualtet(t) && !ishulltet(t);
+        };
+        std::set<int> tets;
+        for (int t : cluster) if (physicalTet(t)) tets.insert(t);
+        for (int ring = 0; ring < 2; ++ring) {
+            const std::vector<int> cur(tets.begin(), tets.end());
+            for (int t : cur)
+                for (int f = 0; f < 4; ++f) {
+                    const int nb = getNeig(t, f);
+                    if (physicalTet(nb)) tets.insert(nb);
+                }
+        }
+        std::set<int> verts;
+        for (int t : tets) for (int v : Elems[t].form) verts.insert(v);
+        if (verts.empty()) return 0;
+        double origin[3] = {DBL_MAX, DBL_MAX, DBL_MAX};
+        for (int v : verts) {
+            const double* p = Nodes[v].pt;
+            if (p[0] < origin[0] || (p[0] == origin[0] && (p[1] < origin[1] ||
+                (p[1] == origin[1] && p[2] < origin[2])))) {
+                origin[0] = p[0]; origin[1] = p[1]; origin[2] = p[2];
+            }
+        }
+        std::vector<std::array<long long, 4>> pts;
+        for (int v : verts) {
+            std::array<long long, 4> k;
+            for (int a = 0; a < 3; ++a) k[a] = std::llround((Nodes[v].pt[a] - origin[a]) * 1e6);
+            k[3] = isbndpnt(v) ? 1 : 0;
+            pts.push_back(k);
+        }
+        std::sort(pts.begin(), pts.end());
+        uint64_t h = 1469598103934665603ULL;
+        h = (h ^ static_cast<uint64_t>(cluster.size())) * 1099511628211ULL;
+        for (const auto& k : pts)
+            for (int a = 0; a < 4; ++a)
+                h = (h ^ static_cast<uint64_t>(k[a])) * 1099511628211ULL;
+        return h;
+    };
+
+    auto collectBadClusters = [&]() {
+        std::vector<int> badTets;
+        std::unordered_set<int> badSet;
+        for (int t = 0; t < static_cast<int>(Elems.size()); ++t) {
+            if (isDelEle(t) || isvirtualtet(t) || ishulltet(t)) continue;
+            if (!exceedsSkewnessLimit(Elems[t].q)) continue;
+            if (isGeometricallyLocked(t)) continue;
+            badTets.push_back(t);
+            badSet.insert(t);
+        }
+        std::stable_sort(badTets.begin(), badTets.end(), [&](int a, int b) {
+            return Elems[a].q < Elems[b].q;
+        });
+        std::unordered_set<int> visited;
+        std::vector<std::vector<int>> clusters;
+        for (int seed : badTets) {
+            if (visited.count(seed)) continue;
+            std::vector<int> comp(1, seed);
+            visited.insert(seed);
+            for (size_t head = 0; head < comp.size(); ++head) {
+                const int t = comp[head];
+                for (int f = 0; f < 4; ++f) {
+                    const int nb = getNeig(t, f);
+                    if (badSet.count(nb) && !visited.count(nb) && Elems[nb].geo == Elems[seed].geo) {
+                        visited.insert(nb);
+                        comp.push_back(nb);
+                    }
+                }
+            }
+            if (comp.size() <= 6) {
+                clusters.push_back(std::move(comp));
+            } else {
+                for (int t : comp) clusters.push_back(std::vector<int>(1, t));
+            }
+        }
+        return clusters;
+    };
+
+    // Ultra-lightweight global homogenization (optlevel 99 only):
+    // 1-2 sweeps of CSR Ideal-Apex (equilateral-target) smoothing + 1 fast depth-0 bulk flip sweep
+    // to bring bulk/average Skewness down to Fluent-class levels (~0.28) in < 1s.
+    auto runFastGlobalHomogenization = [&]() {
+        const auto hStart = getTime_now();
+        // Fast inline equilateral volume skewness (exact orient3d fallback on near-flat tets).
+        auto fastSkewQ = [&](double* a, double* b, double* c, double* d) -> double {
+            const double ab0 = b[0] - a[0], ab1 = b[1] - a[1], ab2 = b[2] - a[2];
+            const double ac0 = c[0] - a[0], ac1 = c[1] - a[1], ac2 = c[2] - a[2];
+            const double ad0 = d[0] - a[0], ad1 = d[1] - a[1], ad2 = d[2] - a[2];
+            const double cx0 = ab1 * ac2 - ab2 * ac1, cx1 = ab2 * ac0 - ab0 * ac2, cx2 = ab0 * ac1 - ab1 * ac0;
+            const double cy0 = ad1 * ab2 - ad2 * ab1, cy1 = ad2 * ab0 - ad0 * ab2, cy2 = ad0 * ab1 - ad1 * ab0;
+            const double cz0 = ac1 * ad2 - ac2 * ad1, cz1 = ac2 * ad0 - ac0 * ad2, cz2 = ac0 * ad1 - ac1 * ad0;
+            // Signed volume * 6 matching orient3d(a, b, d, c) == dot(ab, cross(ac, ad)).
+            const double v6 = ab0 * cz0 + ab1 * cz1 + ab2 * cz2;
+            const double ab2n = ab0 * ab0 + ab1 * ab1 + ab2 * ab2;
+            const double ac2n = ac0 * ac0 + ac1 * ac1 + ac2 * ac2;
+            const double ad2n = ad0 * ad0 + ad1 * ad1 + ad2 * ad2;
+            const double bc0 = c[0] - b[0], bc1 = c[1] - b[1], bc2 = c[2] - b[2];
+            const double bd0 = d[0] - b[0], bd1 = d[1] - b[1], bd2 = d[2] - b[2];
+            const double cd0 = d[0] - c[0], cd1 = d[1] - c[1], cd2 = d[2] - c[2];
+            const double maxE2 = std::max({ab2n, ac2n, ad2n,
+                bc0 * bc0 + bc1 * bc1 + bc2 * bc2,
+                bd0 * bd0 + bd1 * bd1 + bd2 * bd2,
+                cd0 * cd0 + cd1 * cd1 + cd2 * cd2});
+            if (!(maxE2 > 0.0) || !std::isfinite(v6)) return 0.0;
+            if (v6 <= 0.0 || v6 * v6 <= 1e-12 * maxE2 * maxE2 * maxE2) {
+                const double exactVol = GEOM_FUNC::orient3d(a, b, d, c);
+                if (!(exactVol > std::max(0.0, minVolume_bw))) return 0.0;
+                return volumeSkewQuality(a, b, c, d);
+            }
+            const double nx = ad2n * cx0 + ac2n * cy0 + ab2n * cz0;
+            const double ny = ad2n * cx1 + ac2n * cy1 + ab2n * cz1;
+            const double nz = ad2n * cx2 + ac2n * cy2 + ab2n * cz2;
+            const double inv2v = 0.5 / v6;
+            const double r2 = std::max((nx * nx + ny * ny + nz * nz) * (inv2v * inv2v), 0.25 * maxE2);
+            if (!(r2 > 0.0) || !std::isfinite(r2)) return 0.0;
+            constexpr double kReg = 0.32475952641916450533; // 3*sqrt(3)/16
+            const double q = kReg * v6 / (r2 * std::sqrt(r2));
+            return std::isfinite(q) ? std::max(0.0, std::min(1.0, q)) : 0.0;
+        };
+
+        std::vector<uint8_t> fixedNode(Nodes.size(), 0);
+        for (int n = 0; n < static_cast<int>(Nodes.size()); ++n) {
+            if (n == ghost || isDelNod(n) || isbndpnt(n) || lockV.count(n) || periodic_P.count(n))
+                fixedNode[n] = 1;
+        }
+        {
+            const auto end = BndTri.end();
+            for (auto face = BndTri.begin(); face != end; face = BndTri.next(face)) {
+                for (int v : {face.n1, face.n2, face.n3})
+                    if (v >= 0 && v < static_cast<int>(fixedNode.size())) fixedNode[v] = 1;
+            }
+        }
+
+        struct StarFace {
+            int tet;
+            double ax, ay, az;
+            double bx, by, bz;
+            double cx, cy, cz;
+            double maxFaceE2;
+            // Precomputed constant face normal cross product (b-a) x (c-a) oriented so
+            // dot(nf, v - a) > 0 equals orient3d(a, b, c, v) > 0 (i.e. +6*signed_vol).
+            double nfx, nfy, nfz;
+        };
+
+        std::vector<int> starOff, starCur, starTets;
+        std::vector<StarFace> starFaces;
+        std::vector<double> trialQ;
+
+        auto runIdealApexSweep = [&](double omegaPrimary, double minQCutoff = 1.0) -> int {
+            const int nNodes = static_cast<int>(Nodes.size());
+            const int nElems = static_cast<int>(Elems.size());
+            starOff.assign(nNodes + 1, 0);
+            for (int t = 0; t < nElems; ++t) {
+                if (isDelEle(t) || isvirtualtet(t) || ishulltet(t)) continue;
+                for (int j = 0; j < 4; ++j) {
+                    const int v = Elems[t].form[j];
+                    if (v >= 0 && v < nNodes && !fixedNode[v]) ++starOff[v + 1];
+                }
+            }
+            for (int v = 0; v < nNodes; ++v) starOff[v + 1] += starOff[v];
+            starTets.resize(starOff[nNodes]);
+            starCur = starOff;
+            for (int t = 0; t < nElems; ++t) {
+                if (isDelEle(t) || isvirtualtet(t) || ishulltet(t)) continue;
+                for (int j = 0; j < 4; ++j) {
+                    const int v = Elems[t].form[j];
+                    if (v >= 0 && v < nNodes && !fixedNode[v]) starTets[starCur[v]++] = t;
+                }
+            }
+
+            int moved = 0;
+            constexpr double kApexHeight = 1.2408064788027995; // sqrt(8 / (3*sqrt(3)))
+            constexpr double kReg = 0.32475952641916450533;    // 3*sqrt(3)/16
+            for (int v = 0; v < nNodes; ++v) {
+                if (fixedNode[v]) continue;
+                const int beg = starOff[v], end = starOff[v + 1];
+                const int deg = end - beg;
+                if (deg < 4) continue;
+
+                double oldMinQ = 1.0, oldSumQ = 0.0;
+                for (int idx = beg; idx < end; ++idx) {
+                    const double q = Elems[starTets[idx]].q;
+                    if (q < oldMinQ) oldMinQ = q;
+                    oldSumQ += q;
+                }
+                if (oldMinQ >= minQCutoff) continue;
+
+                const double vx = Nodes[v].pt[0], vy = Nodes[v].pt[1], vz = Nodes[v].pt[2];
+                double tx = 0.0, ty = 0.0, tz = 0.0;
+                int validFaces = 0;
+                starFaces.clear();
+                starFaces.reserve(deg);
+
+                for (int idx = beg; idx < end; ++idx) {
+                    const int t = starTets[idx];
+                    const int* fm = Elems[t].form;
+                    int fIdx = -1;
+                    for (int j = 0; j < 4; ++j) if (fm[j] == v) { fIdx = j; break; }
+                    if (fIdx < 0) continue;
+                    int ia, ib, ic, id;
+                    DNC(fIdx, ia, ib, ic, id);
+                    const double* pa = Nodes[fm[ib]].pt;
+                    const double* pb = Nodes[fm[ic]].pt;
+                    const double* pc = Nodes[fm[id]].pt;
+                    const double ux = pb[0] - pa[0], uy = pb[1] - pa[1], uz = pb[2] - pa[2];
+                    const double wx = pc[0] - pa[0], wy = pc[1] - pa[1], wz = pc[2] - pa[2];
+                    const double ex = pc[0] - pb[0], ey = pc[1] - pb[1], ez = pc[2] - pb[2];
+                    double nx = uy * wz - uz * wy, ny = uz * wx - ux * wz, nz = ux * wy - uy * wx;
+                    const double nLen2 = nx * nx + ny * ny + nz * nz;
+                    if (!(nLen2 > 1e-48)) continue;
+                    const double nLen = std::sqrt(nLen2);
+                    if (nx * (vx - pa[0]) + ny * (vy - pa[1]) + nz * (vz - pa[2]) < 0.0) {
+                        nx = -nx; ny = -ny; nz = -nz;
+                    }
+                    const double h = kApexHeight * std::sqrt(0.5 * nLen) / nLen;
+                    tx += (pa[0] + pb[0] + pc[0]) * (1.0 / 3.0) + nx * h;
+                    ty += (pa[1] + pb[1] + pc[1]) * (1.0 / 3.0) + ny * h;
+                    tz += (pa[2] + pb[2] + pc[2]) * (1.0 / 3.0) + nz * h;
+                    ++validFaces;
+                    const double maxF2 = std::max({ux * ux + uy * uy + uz * uz,
+                        wx * wx + wy * wy + wz * wz, ex * ex + ey * ey + ez * ez});
+                    starFaces.push_back(StarFace{t, pa[0], pa[1], pa[2], pb[0], pb[1], pb[2],
+                        pc[0], pc[1], pc[2], maxF2, nx, ny, nz});
+                }
+                if (validFaces != deg) continue;
+                const double invF = 1.0 / static_cast<double>(validFaces);
+                tx *= invF; ty *= invF; tz *= invF;
+
+                trialQ.resize(deg);
+                const int nOmegas = oldMinQ < 0.25 ? 2 : 1;
+                const double omegas[2] = {omegaPrimary, 0.5 * omegaPrimary};
+                for (int oi = 0; oi < nOmegas; ++oi) {
+                    const double px = vx + omegas[oi] * (tx - vx);
+                    const double py = vy + omegas[oi] * (ty - vy);
+                    const double pz = vz + omegas[oi] * (tz - vz);
+                    double newMinQ = 1.0, newSumQ = 0.0;
+                    bool ok = true;
+                    for (int k = 0; k < deg; ++k) {
+                        const StarFace& sf = starFaces[k];
+                        const double pa0 = sf.ax - px, pa1 = sf.ay - py, pa2 = sf.az - pz;
+                        const double pb0 = sf.bx - px, pb1 = sf.by - py, pb2 = sf.bz - pz;
+                        const double pc0 = sf.cx - px, pc1 = sf.cy - py, pc2 = sf.cz - pz;
+                        // v6 = dot(nf, p - a) = -dot(nf, a - p)
+                        const double v6 = -(sf.nfx * pa0 + sf.nfy * pa1 + sf.nfz * pa2);
+                        const double pa2n = pa0 * pa0 + pa1 * pa1 + pa2 * pa2;
+                        const double pb2n = pb0 * pb0 + pb1 * pb1 + pb2 * pb2;
+                        const double pc2n = pc0 * pc0 + pc1 * pc1 + pc2 * pc2;
+                        const double maxE2 = std::max({sf.maxFaceE2, pa2n, pb2n, pc2n});
+                        double q = 0.0;
+                        if (v6 <= 0.0 || v6 * v6 <= 1e-12 * maxE2 * maxE2 * maxE2) {
+                            double orig[3] = {Nodes[v].pt[0], Nodes[v].pt[1], Nodes[v].pt[2]};
+                            Nodes[v].pt[0] = px; Nodes[v].pt[1] = py; Nodes[v].pt[2] = pz;
+                            const int* fm = Elems[sf.tet].form;
+                            const double exactVol = GEOM_FUNC::orient3d(
+                                Nodes[fm[0]].pt, Nodes[fm[1]].pt, Nodes[fm[3]].pt, Nodes[fm[2]].pt);
+                            q = (exactVol > std::max(0.0, minVolume_bw))
+                                ? volumeSkewQuality(Nodes[fm[0]].pt, Nodes[fm[1]].pt, Nodes[fm[2]].pt, Nodes[fm[3]].pt)
+                                : 0.0;
+                            Nodes[v].pt[0] = orig[0]; Nodes[v].pt[1] = orig[1]; Nodes[v].pt[2] = orig[2];
+                            if (!(q > 0.0)) { ok = false; break; }
+                        } else {
+                            // Circumcenter relative to p: (|pc|^2 (pa x pb) + |pb|^2 (pc x pa) + |pa|^2 (pb x pc)) / (2*v6)
+                            const double cx0 = pa1 * pb2 - pa2 * pb1, cx1 = pa2 * pb0 - pa0 * pb2, cx2 = pa0 * pb1 - pa1 * pb0;
+                            const double cy0 = pc1 * pa2 - pc2 * pa1, cy1 = pc2 * pa0 - pc0 * pa2, cy2 = pc0 * pa1 - pc1 * pa0;
+                            const double cz0 = pb1 * pc2 - pb2 * pc1, cz1 = pb2 * pc0 - pb0 * pc2, cz2 = pb0 * pc1 - pb1 * pc0;
+                            const double nx = pc2n * cx0 + pb2n * cy0 + pa2n * cz0;
+                            const double ny = pc2n * cx1 + pb2n * cy1 + pa2n * cz1;
+                            const double nz = pc2n * cx2 + pb2n * cy2 + pa2n * cz2;
+                            const double inv2v = 0.5 / v6;
+                            const double r2 = std::max((nx * nx + ny * ny + nz * nz) * (inv2v * inv2v), 0.25 * maxE2);
+                            q = kReg * v6 / (r2 * std::sqrt(r2));
+                            if (q > 1.0) q = 1.0;
+                            if (!(q > 0.0) || !std::isfinite(q)) { ok = false; break; }
+                        }
+                        trialQ[k] = q;
+                        if (q < newMinQ) newMinQ = q;
+                        newSumQ += q;
+                    }
+                    if (!ok) continue;
+                    const bool better = (newMinQ > oldMinQ + 1e-7) ||
+                        (newMinQ >= oldMinQ - 1e-12 && newSumQ > oldSumQ + 1e-6 * deg) ||
+                        (oldMinQ > 0.25 && newMinQ > 0.22 && newSumQ > oldSumQ + 1e-4 * deg);
+                    if (better) {
+                        Nodes[v].pt[0] = px; Nodes[v].pt[1] = py; Nodes[v].pt[2] = pz;
+                        for (int k = 0; k < deg; ++k) Elems[starFaces[k].tet].q = trialQ[k];
+                        ++moved;
+                        break;
+                    }
+                }
+            }
+            return moved;
+        };
+
+        // Sweep 1: Fast depth-0 bulk flips (2-3 / 3-2 / 4-4) on tets with Skewness > 0.60
+        // FIRST, so valence-3 flat tets are eliminated before smoothing.
+        const int savedDepth = optflipdeep;
+        optflipdeep = 0;
+        int bulkFlips = 0;
+        const int nElems = static_cast<int>(Elems.size());
+        for (int t = 0; t < nElems; ++t) {
+            if (isDelEle(t) || isvirtualtet(t) || ishulltet(t)) continue;
+            if (Elems[t].q >= 0.40) continue; // Skewness <= 0.60
+            int cur = t;
+            if (removebadtet(cur, -1) > 0) ++bulkFlips;
+        }
+        optflipdeep = savedDepth;
+        const auto t1 = getTime_now();
+
+        // Sweep 2: Full cached Ideal-Apex smoothing pass across all interior vertices.
+        const int moved1 = runIdealApexSweep(0.80, 1.0);
+        const auto t2 = getTime_now();
+
+        // Sweep 3: Quick second pass only on stars that still have Skewness > 0.45 (q < 0.55).
+        const int moved2 = runIdealApexSweep(0.75, 0.55);
+        if (infolevel > 0) {
+            const auto t3 = getTime_now();
+            meshLogger->info("Volume Skewness fast homogenization: flips={}({:.3f}s) smooth1={}({:.3f}s) smooth2={}({:.3f}s) total={:.3f}s",
+                bulkFlips, getTime(hStart, t1), moved1, getTime(t1, t2), moved2, getTime(t2, t3), getTime(hStart, t3));
+        }
+    };
+
+    const auto passStart = getTime_now();
+    prepareQuality(0);
+    SkewQuality bestQuality = measureSkewQuality();
+    logRound(0, bestQuality, SkewRoundStats{}, getTime(passStart, getTime_now()));
+
+    std::unordered_set<uint64_t> failedLocalSignatures;
+    if (args.optloop > 0) {
+        runFastGlobalHomogenization();
+        bestQuality = measureSkewQuality();
+    }
+    for (int loop = 0; loop < args.optloop && bestQuality.nBad > 0; ++loop) {
+        const auto roundStart = getTime_now();
+        skewStats = SkewRoundStats{};
+
+        // Round 0 clears the bulk of bad cells with one global pass followed by fast
+        // active-set flips/collapses/smoothing (no repeated full-mesh scans).
+        if (loop == 0) {
+            const auto savedPointBudget = topologyInteriorPointBudget;
+            topologyInteriorPointBudget = 0;
+            TopologicalPass(improve_goal, 0, 1, true);
+            SmoothPass(1, improve_goal);
+            topologyInteriorPointBudget = savedPointBudget;
+            runActiveBadCleanup(3, 5);
+        }
+
+        // Single-tier local combined optimization (maxRings = 2) with skip caches.
+        const auto clusters = collectBadClusters();
+        for (const auto& cluster : clusters) {
+            std::vector<int> liveCluster;
+            bool anyBad = false;
+            for (int t : cluster) {
+                if (t >= 0 && t < static_cast<int>(Elems.size()) && !isDelEle(t) &&
+                    !isvirtualtet(t) && !ishulltet(t)) {
+                    liveCluster.push_back(t);
+                    if (exceedsSkewnessLimit(Elems[t].q)) anyBad = true;
+                }
+            }
+            if (!anyBad) continue;
+            const uint64_t sig = clusterSignature(liveCluster);
+            const uint64_t ssig = shapeSignature(liveCluster);
+            if (failedLocalSignatures.count(sig) || failedLocalSignatures.count(ssig)) continue;
+            if (!optimizeSkewLocalCluster(liveCluster, true, true, 2)) {
+                failedLocalSignatures.insert(sig);
+                failedLocalSignatures.insert(ssig);
+            }
+        }
+
+        if (loop > 0 && skewStats.localOptAccepted == 0) {
+            logRound(loop + 1, bestQuality, skewStats, getTime(roundStart, getTime_now()));
+            break;
+        }
+
+        // Propagate local improvements outward strictly on the active bad set.
+        runActiveBadCleanup(2, 1);
+        const SkewQuality current = measureSkewQuality();
+        const double elapsed = getTime(roundStart, getTime_now());
+        const bool improved = isBetterSkewQuality(bestQuality, current);
+        const bool countDropped = current.nBad < bestQuality.nBad || current.n95 < bestQuality.n95;
+        const bool worstDropped = current.worst < bestQuality.worst - 1e-3;
+        if (improved) bestQuality = current;
+        logRound(loop + 1, bestQuality, skewStats, elapsed);
+        if (!improved) break;
+        if (loop >= 1 && !countDropped && !worstDropped) break;
+    }
+    if (bestQuality.nBad && infolevel > 0)
+        meshLogger->warn("Volume Skewness target unmet: {} cells above {}", bestQuality.nBad, improve_goal);
+    return 1;
 }
 
 int DT::TraditionalOptPass(Args& args) {
@@ -1001,6 +1664,7 @@ double DT::prepareQuality(double optTh) {
 
 		Elems[i].q = q;
 	}
+    if (improve_Metric == VOLUME_SKEWNESS_METRIC) return skewnessLimit();
     // Rank physical cells only, using the just-refreshed active metric.
     // A fixed fraction would keep optimizing millions of already good cells
     // as the distribution improves. Cap its rank while retaining small-mesh behavior.
@@ -1133,7 +1797,7 @@ int DT::SmoothPass(int nloop, double improve_goal) {
         // Accepted point moves are final. Only compute the floors needed by
         // their local guards; do not snapshot or re-evaluate the whole sweep.
         double minimumQualityFloor = 1e-12;
-        const bool singleMetric=improve_Metric==2 || improve_Metric==6;
+        const bool singleMetric=improve_Metric==2 || improve_Metric==6 || improve_Metric==VOLUME_SKEWNESS_METRIC;
         // Single-metric smoothing has no unrelated metric floors.
         if (!singleMetric && optimizationPolicy.enabled) {
             const auto quality = measureOptimizationQuality(*this);
@@ -1141,13 +1805,21 @@ int DT::SmoothPass(int nloop, double improve_goal) {
             optimizationPolicy.angleFloor = quality.minAngle;
             optimizationPolicy.jacobianFloor = quality.minJacobian;
         } else if (!singleMetric) {
-            minimumQualityFloor = DBL_MAX;
-            for (int t = 0; t < static_cast<int>(Elems.size()); ++t) {
-                if (isDelEle(t) || isvirtualtet(t) || ishulltet(t)) continue;
-                const auto& f = Elems[t].form;
-                minimumQualityFloor = std::min(minimumQualityFloor,
-                    quality_sus(Nodes[f[0]].pt, Nodes[f[1]].pt, Nodes[f[2]].pt, Nodes[f[3]].pt));
+            const int workers = activeDTThreads(*this, 0, Elems.size());
+            std::vector<double> minima(workers, DBL_MAX);
+#pragma omp parallel num_threads(workers) if(workers > 1)
+            {
+                double localMin = DBL_MAX;
+#pragma omp for schedule(static)
+                for (int t = 0; t < static_cast<int>(Elems.size()); ++t) {
+                    if (isDelEle(t) || isvirtualtet(t) || ishulltet(t)) continue;
+                    const auto& f = Elems[t].form;
+                    localMin = std::min(localMin,
+                        quality_sus(Nodes[f[0]].pt, Nodes[f[1]].pt, Nodes[f[2]].pt, Nodes[f[3]].pt));
+                }
+                minima[omp_get_thread_num()] = localMin;
             }
+            minimumQualityFloor = *std::min_element(minima.begin(), minima.end());
         }
         colorBadQualityNodes(colors, improve_goal);
         // Also exclude value-only links; periodic groups own all their members.
@@ -1179,11 +1851,12 @@ int DT::SmoothPass(int nloop, double improve_goal) {
         // Serialize complete periodic orbits after ordinary workers finish:
         // paired stars may overlap each other or otherwise independent colors.
         if (!periodicGroups.empty() && modifyBnd &&
-            (improve_Metric == SUS_METRIC || improve_Metric == 2 || improve_Metric == 6)) {
+            (improve_Metric == SUS_METRIC || singleMetric)) {
             std::vector<unsigned char> candidate(Nodes.size(), 0);
             for (int t = 0; t < static_cast<int>(Elems.size()); ++t) {
                 if (isDelEle(t) || isvirtualtet(t) || ishulltet(t)) continue;
-                if (!(improve_goal >= 1 || Elems[t].q < improve_goal)) continue;
+                if (improve_Metric == VOLUME_SKEWNESS_METRIC ? !exceedsSkewnessLimit(Elems[t].q)
+                    : !(improve_goal >= 1 || Elems[t].q < improve_goal)) continue;
                 for (int n : Elems[t].form) candidate[n] = 1;
             }
             for (const auto& group : periodicGroups) {
@@ -1462,20 +2135,32 @@ int DT::tryTopologyRepair(const TopologyCandidate& candidate, double insertionAn
 
 int DT::TopologicalPass(double improve_goal, double repair_angle_degrees, int nloop, bool deferQualityRepairs) {
     MeshStageLog stageLog(*this, "Topology", 2);
-    deferQualityRepairs = deferQualityRepairs && AniSol.empty() && topologyRepairEnabled && !topologyRepairDeferred;
+    if (improve_Metric != VOLUME_SKEWNESS_METRIC)
+        deferQualityRepairs = deferQualityRepairs && AniSol.empty() && topologyRepairEnabled && !topologyRepairDeferred;
     if (!std::isfinite(repair_angle_degrees) || repair_angle_degrees < 0 || repair_angle_degrees > 180)
         throw std::invalid_argument("Topology repair angle must be in [0, 180] degrees");
     size_t totalSuccess = 0, totalCandidates = 0;
     for (int loop = 0; loop < nloop; ++loop) {
         std::vector<TopologyCandidate> candidates;
+        // Classify frozen cells in parallel, then gather in tet order to
+        // preserve stable-sort ties and the serial sequence of mesh edits.
+        std::vector<unsigned char> selected(Elems.size(), 0);
+        const int workers = activeDTThreads(*this, 0, Elems.size());
+#pragma omp parallel for num_threads(workers) if(workers > 1) schedule(static)
         for (int t = 0; t < static_cast<int>(Elems.size()); ++t) {
             if (isDelEle(t) || isvirtualtet(t) || ishulltet(t) || Elems[t].q < 0) continue;
+            if (improve_Metric == VOLUME_SKEWNESS_METRIC) {
+                selected[t] = exceedsSkewnessLimit(Elems[t].q);
+                continue;
+            }
             // Geometrically poor cells must not be hidden by a different
             // active objective or its cached threshold.
             if (Elems[t].q <= improve_goal || (improve_Metric != 8 && topologyRepairEnabled && !topologyRepairDeferred &&
                 needsTopologyRepair(t, repair_angle_degrees)))
-                candidates.push_back(topologyCandidate(t));
+                selected[t] = 1;
         }
+        for (int t = 0; t < static_cast<int>(selected.size()); ++t)
+            if (selected[t]) candidates.push_back(topologyCandidate(t));
         std::stable_sort(candidates.begin(), candidates.end(),
             [&](const TopologyCandidate& a, const TopologyCandidate& b) {
                 return Elems[a.tet].q < Elems[b.tet].q;
@@ -1500,19 +2185,56 @@ int DT::TopologicalPass_serial(const std::vector<TopologyCandidate>& candidates,
     double improve_goal, double repair_angle_degrees, bool deferQualityRepairs) {
     MeshStageLog stageLog(*this, "Serial topology", 2);
     int success = 0;
-    for (const auto& candidate : candidates) {
+    int insertionAttempts = 0, insertions = 0;
+    for (auto candidate : candidates) {
+        // Failed flips can restore the same physical tet in a different slot.
+        if (improve_Metric == VOLUME_SKEWNESS_METRIC && !topologyCandidateCurrent(candidate)) {
+            const int vertex = candidate.form[0];
+            if (isDelNod(vertex)) continue;
+            std::vector<int> star;
+            findSphere(vertex,star);
+            for (int cell : star) {
+                candidate.tet = cell;
+                if (topologyCandidateCurrent(candidate)) break;
+            }
+        }
         if (!topologyCandidateCurrent(candidate) || Elems[candidate.tet].q < 0 ||
-            (Elems[candidate.tet].q > improve_goal &&
+            (improve_Metric == VOLUME_SKEWNESS_METRIC ? !exceedsSkewnessLimit(Elems[candidate.tet].q) :
+             Elems[candidate.tet].q > improve_goal &&
              (improve_Metric == 8 || topologyRepairDeferred || !needsTopologyRepair(candidate.tet, repair_angle_degrees)))) continue;
         int t = candidate.tet;
         const int result = removebadtet(t, -1);
         if (result == 1) ++success;
         // A deferred caller may restrict repair to geometric emergencies.
         // Normal quality passes reach the full existing-vertex repair chain.
+        else if (improve_Metric == VOLUME_SKEWNESS_METRIC) {
+            if (t >= 0) candidate.tet = t;
+            if (result == 0 && topologyCandidateCurrent(candidate) &&
+                exceedsSkewnessLimit(Elems[candidate.tet].q)) {
+                if (collapsePoorTetShortEdge(candidate.tet,0)) {
+                    ++success;
+                } else if (topologyInteriorPointBudget && topologyInteriorCellBudget) {
+                    if (deferQualityRepairs) {
+                        bool allBoundary = true;
+                        for (int v : Elems[candidate.tet].form)
+                            if (!isbndpnt(v)) allBoundary = false;
+                        if (!allBoundary) continue;
+                    }
+                    ++insertionAttempts;
+                    ++skewStats.insertAttempts;
+                    const int inserted = insertInteriorRepair(candidate.tet);
+                    insertions += inserted;
+                    skewStats.insertSuccess += inserted;
+                    success += inserted;
+                }
+            }
+        }
         else if (improve_Metric != 8 && result == 0 && t >= 0 && !isDelEle(t) &&
             (!deferQualityRepairs || needsTopologyRepair(t, repair_angle_degrees)))
             success += tryTopologyRepair(topologyCandidate(t), repair_angle_degrees) == 1;
     }
+    if (insertionAttempts && infolevel > 0)
+        meshLogger->info("Interior insertions: {}/{}",insertions,insertionAttempts);
     return success;
 }
 
@@ -1844,6 +2566,64 @@ int DT::removebadtet_addPnt(int iElm) {
 	return 0;
 }
 
+// Both insertion paths commit the final, validated serial plan.
+int DT::commitInteriorInsertion() {
+    BWPlan& plan = serialBW.plan;
+    const size_t committedGrowth = plan.faces.size() > plan.cavity.size()
+        ? plan.faces.size() - plan.cavity.size() : 0;
+    std::vector<int>& slots = serialBW.slots;
+    slots.clear(); slots.reserve(plan.faces.size());
+    const int node = addNode(plan.request.point[0],plan.request.point[1],plan.request.point[2],plan.request.space);
+    try {
+        for (size_t i = 0; i < plan.faces.size(); ++i) slots.push_back(addElem());
+    } catch (...) {
+        for (int slot : slots) DelEle(slot);
+        DelNod(node); throw;
+    }
+    commitBW(*this,plan,node,slots); finishBW(*this,plan);
+    --topologyInteriorPointBudget; topologyInteriorCellBudget -= committedGrowth;
+    return node;
+}
+
+// Standalone insertion at the exact circumcenter. The BW volume-only path
+// enforces positive orientation and connectivity, without shape thresholds.
+int DT::insertCircumcenter(int tet) {
+    if (omp_in_parallel())
+        throw std::logic_error("Circumcenter insertion must run outside a parallel region");
+    if (!improve_step || !AniSol.empty() || !topologyInteriorPointBudget ||
+        !topologyInteriorCellBudget || tet < 0 || tet >= static_cast<int>(Elems.size()) ||
+        isDelEle(tet) || isvirtualtet(tet) || ishulltet(tet)) return 0;
+
+    const auto& v = Elems[tet].form;
+    BWRequest request;
+    request.info = 1;
+    request.trackAccess = false;
+    request.acceptance = BWAcceptance::VolumeOnly;
+    request.seeds.push_back(tet);
+    request.initShell = initBWshell;
+    if (!calCircum(Nodes[v[0]].pt,Nodes[v[1]].pt,Nodes[v[2]].pt,Nodes[v[3]].pt,
+                   request.point.data(),nullptr)) return 0;
+    for (double x : request.point) if (!std::isfinite(x)) return 0;
+    for (int n : v) request.space += .25 * Nodes[n].space;
+
+    BWPlan& plan = serialBW.plan;
+    if (planBW(*this,request,plan) != BWStatus::Ready) return 0;
+    // A remote circumcenter can locate a different cavity. Do not refine
+    // unrelated cells or cross a constrained region boundary.
+    if (std::find(plan.cavity.begin(),plan.cavity.end(),tet) == plan.cavity.end()) {
+        if (infolevel > 1) meshLogger->debug("Circumcenter missed seed {}",tet);
+        return 0;
+    }
+    const int region = Elems[tet].geo;
+    for (int cell : plan.cavity)
+        if (ishulltet(cell) || isvirtualtet(cell) || Elems[cell].geo != region) return 0;
+    for (const BWFace& face : plan.faces)
+        if (face.geo != region) return 0;
+    if (plan.faces.size() > plan.cavity.size() + topologyInteriorCellBudget) return 0;
+    commitInteriorInsertion();
+    return 1;
+}
+
 // Preview a constrained BW cavity before allocating a node or committing cells.
 // This path never splits boundary edges or moves existing boundary vertices.
 int DT::insertInteriorRepair(int tet) {
@@ -1863,6 +2643,7 @@ int DT::insertInteriorRepair(int tet) {
     });
     BWPlan& plan = serialBW.plan;
     int plansLeft=6, smoothLeft=2;
+    int missedSeed=0;
     for (size_t attempt = 0; attempt <= order.size(); ++attempt) {
         const bool circumcenter = attempt == order.size();
         BWRequest request;
@@ -1892,7 +2673,10 @@ int DT::insertInteriorRepair(int tet) {
             if (planBWOnEdge(*this, request, plan) != BWStatus::Ready &&
                 !rescueInteriorPlan(plan,tet,plansLeft,smoothLeft,std::sqrt(lengths[order[0]]))) continue;
         }
-        if (std::find(plan.cavity.begin(), plan.cavity.end(), tet) == plan.cavity.end()) continue;
+        if (std::find(plan.cavity.begin(), plan.cavity.end(), tet) == plan.cavity.end()) {
+            ++missedSeed;
+            continue;
+        }
         // Reject cross-region cavities and enforce the remaining growth budget.
         const int region = Elems[tet].geo;
         bool valid = true;
@@ -1904,6 +2688,13 @@ int DT::insertInteriorRepair(int tet) {
         const size_t growth = plan.faces.size() > plan.cavity.size()
             ? plan.faces.size() - plan.cavity.size() : 0;
         if (growth > topologyInteriorCellBudget) continue;
+        // Level 99 uses skewness to select seeds, never to veto insertion.
+        // BW has already checked orientation and topology. Skip the relative
+        // volume floor and all shape guards, including the circumcenter SUS test.
+        if (improve_Metric == VOLUME_SKEWNESS_METRIC) {
+            commitInteriorInsertion();
+            return 1;
+        }
         double oldMinVolume = DBL_MAX;
         for (int cell : plan.cavity) {
             const double volume = calVolume(cell);
@@ -1922,9 +2713,6 @@ int DT::insertInteriorRepair(int tet) {
         }
         if (!valid && (circumcenter || !rescueInteriorPlan(plan,tet,plansLeft,smoothLeft,
             std::sqrt(lengths[order[0]])))) continue;
-        // Rescue can replace the planned cavity; derive its growth again.
-        const size_t committedGrowth=plan.faces.size()>plan.cavity.size()
-            ? plan.faces.size()-plan.cavity.size():0;
         if (improve_Metric == 8) {
             std::vector<std::array<int,4>> replacement;
             const int proposedNode = static_cast<int>(Nodes.size());
@@ -1947,22 +2735,14 @@ int DT::insertInteriorRepair(int tet) {
                     Nodes[face.vertices[0]].pt, Nodes[face.vertices[1]].pt, Nodes[face.vertices[2]].pt));
             if (!(newMinimum >= oldMinimum)) continue;
         }
-        std::vector<int>& slots = serialBW.slots;
-        slots.clear(); slots.reserve(plan.faces.size());
-        const int node = addNode(plan.request.point[0],plan.request.point[1],plan.request.point[2],plan.request.space);
-        try {
-            for (size_t i = 0; i < plan.faces.size(); ++i) slots.push_back(addElem());
-        } catch (...) {
-            for (int slot : slots) DelEle(slot);
-            DelNod(node); throw;
-        }
-        commitBW(*this,plan,node,slots); finishBW(*this,plan);
-        --topologyInteriorPointBudget; topologyInteriorCellBudget -= committedGrowth;
+        const int node = commitInteriorInsertion();
         if (circumcenter && infolevel > 1)
             meshLogger->debug("Interior circumcenter insertion succeeded: seed={} node={}", tet, node);
         // Leave quality recovery to subsequent topology/smoothing passes.
         return 1;
     }
+    if (improve_Metric == VOLUME_SKEWNESS_METRIC && infolevel > 1)
+        meshLogger->debug("Interior insertion failed: seed={} missedSeed={}",tet,missedSeed);
     return 0;
 }
 
@@ -3034,7 +3814,7 @@ int DT::canDestroyShortEdge(int iElm, int ia, int ib, double Threshold) {
 				continue;
 			if (isMeshEdge(pb, neighbour))
 				continue;
-			if (contractionEdgeLength(pb, neighbour) > ani_upper)
+			if (improve_Metric != VOLUME_SKEWNESS_METRIC && contractionEdgeLength(pb, neighbour) > ani_upper)
 				return 0;
 		}
 	}
@@ -3267,7 +4047,7 @@ int DT::destroyShortEdge(int iElm, int ia, int ib, double Threshold) {
 				continue;
 			if (isMeshEdge(pb, neighbour))
 				continue;
-			if (contractionEdgeLength(pb, neighbour) > ani_upper)
+			if (improve_Metric != VOLUME_SKEWNESS_METRIC && contractionEdgeLength(pb, neighbour) > ani_upper)
 				return 0;
 		}
 	}
@@ -6753,7 +7533,8 @@ int DT::collapsePoorTetShortEdge(int tet, double angleDegrees, detail::QualityBu
     // Reserve contraction for geometrically poor seeds; other candidates
     // continue through the existing flips, remeshing and insertion chain.
     const auto& points = Elems[tet].form;
-    if (!needsTopologyRepair(tet, qualityCollapseSeedAngle) &&
+    const bool skew = improve_Metric == VOLUME_SKEWNESS_METRIC;
+    if (!skew && !needsTopologyRepair(tet, qualityCollapseSeedAngle) &&
         !(ScaledJacobian(Nodes[points[0]].pt, Nodes[points[1]].pt,
             Nodes[points[2]].pt, Nodes[points[3]].pt) < qualityCollapseSeedJacobian)) return 0;
     const std::array<int,4> seed = {{Elems[tet].form[0],Elems[tet].form[1],Elems[tet].form[2],Elems[tet].form[3]}};
@@ -6766,8 +7547,9 @@ int DT::collapsePoorTetShortEdge(int tet, double angleDegrees, detail::QualityBu
     }
     std::stable_sort(edges.begin(),edges.end(),[](const Edge& a,const Edge& b){return a.length < b.length;});
     for (const auto& edge : edges) {
-        // A short edge is relative to this poor cell, not to a global minimum.
-        if (!(edge.length > 0 && edge.length < qualityCollapseShortEdgeRatio * longest)) break;
+        // In quality-only mode preview all interior collapse directions;
+        // geometry and the full changed star decide which are admissible.
+        if (!(edge.length > 0 && (skew || edge.length < qualityCollapseShortEdgeRatio * longest))) break;
         for (int direction = 0; direction < 2; ++direction) {
             const int ia = direction ? edge.b : edge.a, ib = direction ? edge.a : edge.b;
             const int remove = seed[ia], keep = seed[ib];
@@ -6775,7 +7557,7 @@ int DT::collapsePoorTetShortEdge(int tet, double angleDegrees, detail::QualityBu
             const int level = collapsePointLevel(remove), keepLevel = collapsePointLevel(keep);
             // Keep ridges/corners fixed. A facet point may merge into its own
             // ridge/corner; an interior point may merge into a boundary point.
-            if ((improve_Metric == 8 && level != 0) || level > 1 || level > keepLevel || lockV.count(remove) ||
+            if ((skew && (isbndpnt(remove) || skewProtectedNodes.count(remove))) || ((improve_Metric == 8 || skew) && level != 0) || level > 1 || level > keepLevel || lockV.count(remove) ||
                 periodic_P.count(remove) || periodic_P.count(keep) || (isbndpnt(remove) && !modifyBnd)) continue;
             std::unordered_set<int> faces;
             if (level) findSphere_tri(remove,faces);
@@ -6802,7 +7584,40 @@ int DT::collapsePoorTetShortEdge(int tet, double angleDegrees, detail::QualityBu
                 if(!sameFace || (keepLevel==1 && (otherFace || SurEdgs[*boundary].constrain>0))) continue;
             }
             std::vector<int> starA,starB;
-            findSphere(remove,starA); findSphere(keep,starB);
+            findSphere(remove,starA);
+            if (skew) {
+                // Only an interior vertex may disappear. Check every surviving
+                // cell of its star before committing the directional collapse.
+                bool valid = true;
+                double oldMin = 1, newMin = 1;
+                for (int cell : starA) {
+                    if (ishulltet(cell) || isvirtualtet(cell) || Elems[cell].geo != Elems[tet].geo) {
+                        valid = false;
+                        break;
+                    }
+                    oldMin = std::min(oldMin,Elems[cell].q);
+                    if (isNod_in_Tet(keep,cell) >= 0) continue;
+                    double* p[4];
+                    for (int k=0;k<4;++k) {
+                        const int n = Elems[cell].form[k];
+                        p[k] = Nodes[n == remove ? keep : n].pt;
+                    }
+                    const double q = volumeSkewQuality(p[0],p[1],p[2],p[3]);
+                    // The seed disappears. Preserve every good neighbor and
+                    // compare the worst quality over the full changed star.
+                    newMin = std::min(newMin,q);
+                    if (!(q>0) || (exceedsSkewnessLimit(q) && !exceedsSkewnessLimit(Elems[cell].q))) {
+                        valid = false;
+                        break;
+                    }
+                }
+                if (valid && newMin >= oldMin && destroyShortEdge(tet,ia,ib,1e-14)) {
+                    ++qualityEdgeCollapses;
+                    return 1;
+                }
+                continue;
+            }
+            findSphere(keep,starB);
             std::set<int> cavity(starA.begin(),starA.end()); cavity.insert(starB.begin(),starB.end());
             OptimizationQuality oldQuality,newQuality;
             OptimizationQuality oldChanged,newChanged;

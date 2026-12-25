@@ -787,6 +787,7 @@ void DT::getMeshEdgebyGeo(Mesh& mesh) {
 //--------------------- Mesh Quality ---------------------
 double DT::tetquality(double v1[3], double v2[3], double v3[3], double v4[3], double* AniMetric, int qualmeasure) {
     // Return only the requested metric; other quality objectives cannot veto it.
+    if (qualmeasure == VOLUME_SKEWNESS_METRIC) return volumeSkewQuality(v1,v2,v3,v4);
     if (qualmeasure == ANGLE_JACOBIAN_METRIC) {
         double low = 0, high = 0; std::vector<double> angles;
         if (!CalDihedral(v1, v2, v4, v3, low, high, angles, true)) return 0;
@@ -1118,7 +1119,7 @@ int DT::getmm(int p1, int p2, int p3, int p4, double* mm) {
 }
 
 double DT::ScaledJacobian(double v1[3],double v2[3],double v3[3],double v4[3], double eps) {
-	// µ±Ç°³ÌĞòÖĞµÄÕıÏòËÄÃæÌåË³Ğò£º
+	// å½“å‰ç¨‹åºä¸­çš„æ­£å‘å››é¢ä½“é¡ºåºï¼š
 	// orient3d(v1, v2, v4, v3) = 6 * signed volume
 	const double jacobian =
 		static_cast<double>(
@@ -1129,7 +1130,7 @@ double DT::ScaledJacobian(double v1[3],double v2[3],double v3[3],double v4[3], d
 		return 0.0;
 	}
 
-	// ÁùÌõ±ß³¤
+	// å…­æ¡è¾¹é•¿
 	const double l12 = distance(v1, v2);
 	const double l13 = distance(v1, v3);
 	const double l14 = distance(v1, v4);
@@ -1137,15 +1138,15 @@ double DT::ScaledJacobian(double v1[3],double v2[3],double v3[3],double v4[3], d
 	const double l24 = distance(v2, v4);
 	const double l34 = distance(v3, v4);
 
-	// ËÄ¸ö¶¥µã´¦ÈıÌõ¹ØÁª±ß³¤¶ÈµÄ³Ë»ı
+	// å››ä¸ªé¡¶ç‚¹å¤„ä¸‰æ¡å…³è”è¾¹é•¿åº¦çš„ä¹˜ç§¯
 	const double lambda1 = l12 * l13 * l14;
 	const double lambda2 = l12 * l23 * l24;
 	const double lambda3 = l13 * l23 * l34;
 	const double lambda4 = l14 * l24 * l34;
 
-	// Scaled Jacobian È¡ËÄ¸ö¶¥µã¹éÒ»»¯ Jacobian µÄ×îĞ¡Öµ¡£
-	// ÒòÎªËÄ¸ö¶¥µãµÄ Jacobian ¾ø¶ÔÖµÏàÍ¬£¬
-	// µÈ¼ÛÓÚ³ıÒÔ×î´óµÄ±ß³¤³Ë»ı¡£
+	// Scaled Jacobian å–å››ä¸ªé¡¶ç‚¹å½’ä¸€åŒ– Jacobian çš„æœ€å°å€¼ã€‚
+	// å› ä¸ºå››ä¸ªé¡¶ç‚¹çš„ Jacobian ç»å¯¹å€¼ç›¸åŒï¼Œ
+	// ç­‰ä»·äºé™¤ä»¥æœ€å¤§çš„è¾¹é•¿ä¹˜ç§¯ã€‚
 	const double denominator = std::max(
 		std::max(lambda1, lambda2),
 		std::max(lambda3, lambda4)
@@ -1157,7 +1158,7 @@ double DT::ScaledJacobian(double v1[3],double v2[3],double v3[3],double v4[3], d
 
 	double quality = std::sqrt(2.0) * jacobian / denominator;
 
-	// ·ÀÖ¹¸¡µãÎó²îµ¼ÖÂ½á¹ûÂÔÎ¢³¬³öÀíÂÛ·¶Î§
+	// é˜²æ­¢æµ®ç‚¹è¯¯å·®å¯¼è‡´ç»“æœç•¥å¾®è¶…å‡ºç†è®ºèŒƒå›´
 	if (quality > 1.0) {
 		quality = 1.0;
 	}
@@ -1171,10 +1172,10 @@ double DT::ScaledJacobian(double v1[3],double v2[3],double v3[3],double v4[3], d
 //double DT::ScaledJacobian(double v1[3], double v2[3],double v3[3], double v4[3],double eps){
 //	const double o = dt::GEOM_FUNC::orient3d(v1, v2, v4, v3);
 //	if (o == 0.0) 
-//		return 0.0; // ÍË»¯
+//		return 0.0; // é€€åŒ–
 //	const double sgn = (o > 0.0) ? 1.0 : -1.0;
 //
-//	// 2) Jacobian£¨ÓÃ±ê×¼ÈıÖØ»ıµÄ¡°´óĞ¡¡±£¬·ûºÅ½»¸ø orient£©
+//	// 2) Jacobianï¼ˆç”¨æ ‡å‡†ä¸‰é‡ç§¯çš„â€œå¤§å°â€ï¼Œç¬¦å·äº¤ç»™ orientï¼‰
 //	double e12[3], e13[3], e14[3];
 //	vsub3(v2, v1, e12);
 //	vsub3(v3, v1, e13);
@@ -1182,12 +1183,12 @@ double DT::ScaledJacobian(double v1[3],double v2[3],double v3[3],double v4[3], d
 //
 //	double c[3];
 //	cross(e12, e13, c);
-//	const double Jabs = std::fabs(dot(c, e14)); // Ö»È¡´óĞ¡
-//	const double J = sgn * Jabs;             // ·ûºÅ¶ÔÆë orient3d
+//	const double Jabs = std::fabs(dot(c, e14)); // åªå–å¤§å°
+//	const double J = sgn * Jabs;             // ç¬¦å·å¯¹é½ orient3d
 //
 //	if (J == 0)
 //		return o;
-//	// 3) VERDICT ·ÖÄ¸£ºËÄ¸ö¶¥µã´¦¡°ÈıÌõ incident ±ß³¤³Ë»ı¡±µÄ×î´óÖµ
+//	// 3) VERDICT åˆ†æ¯ï¼šå››ä¸ªé¡¶ç‚¹å¤„â€œä¸‰æ¡ incident è¾¹é•¿ä¹˜ç§¯â€çš„æœ€å¤§å€¼
 //	// vertex v1: |v2-v1| |v3-v1| |v4-v1|
 //	// vertex v2: |v1-v2| |v3-v2| |v4-v2|
 //	// vertex v3: |v1-v3| |v2-v3| |v4-v3|
@@ -1212,7 +1213,7 @@ double DT::ScaledJacobian(double v1[3],double v2[3],double v3[3],double v4[3], d
 //	// 4) scaled jacobian
 //	double q = std::sqrt(2.0) * (J / denom);
 //
-//	// 5) Ç¿ÖÆ·¶Î§ [-1, 1]
+//	// 5) å¼ºåˆ¶èŒƒå›´ [-1, 1]
 //	if (q > 1.0) q = 1.0;
 //	if (q < -1.0) q = -1.0;
 //	return q;
@@ -1293,26 +1294,26 @@ double DT::caltri33_ani(double v1[3], double v2[3], double v3[3], double* AniMet
 	double ab[3], ac[3], bc[3], mm[6];
 	double area, det, h1, h2, h3, rap, num, cal;
 
-	// Æ½¾ù¸÷ÏòÒìĞÔ¶ÈÁ¿ÕÅÁ¿ (3¸öµã)
+	// å¹³å‡å„å‘å¼‚æ€§åº¦é‡å¼ é‡ (3ä¸ªç‚¹)
 	for (int i = 0; i < 6; i++) {
 		mm[i] = (AniMetric[i] + AniMetric[6 + i] + AniMetric[12 + i]) / 3.0;
 	}
 
-	// ±ßÏòÁ¿
+	// è¾¹å‘é‡
 	for (int i = 0; i < 3; i++) {
 		ab[i] = v2[i] - v1[i];
 		ac[i] = v3[i] - v1[i];
 		bc[i] = v3[i] - v2[i];
 	}
 
-	// ¼¸ºÎÃæ»ı£¨ÏòÁ¿²æ»ıµÄÒ»°ë£©
+	// å‡ ä½•é¢ç§¯ï¼ˆå‘é‡å‰ç§¯çš„ä¸€åŠï¼‰
 	double nx = ab[1] * ac[2] - ab[2] * ac[1];
 	double ny = ab[2] * ac[0] - ab[0] * ac[2];
 	double nz = ab[0] * ac[1] - ab[1] * ac[0];
 	area = 0.5 * sqrt(nx * nx + ny * ny + nz * nz);
 	if (area <= 0.0) return 0.0;
 
-	// ¸÷ÏòÒìĞÔ¶ÈÁ¿ÕÅÁ¿µÄĞĞÁĞÊ½
+	// å„å‘å¼‚æ€§åº¦é‡å¼ é‡çš„è¡Œåˆ—å¼
 	det = mm[0] * (mm[3] * mm[5] - mm[4] * mm[4])
 		- mm[1] * (mm[1] * mm[5] - mm[2] * mm[4])
 		+ mm[2] * (mm[1] * mm[4] - mm[2] * mm[3]);
@@ -1322,7 +1323,7 @@ double DT::caltri33_ani(double v1[3], double v2[3], double v3[3], double* AniMet
 
 	det = sqrt(det) * area;
 
-	// ÔÚ¶ÈÁ¿ mm ÏÂµÄ±ß³¤Æ½·½
+	// åœ¨åº¦é‡ mm ä¸‹çš„è¾¹é•¿å¹³æ–¹
 #define LEN_SQ(u) (mm[0]*u[0]*u[0] + mm[3]*u[1]*u[1] + mm[5]*u[2]*u[2] + 2.0*(mm[1]*u[0]*u[1] + mm[2]*u[0]*u[2] + mm[4]*u[1]*u[2]))
 
 	h1 = LEN_SQ(ab);
@@ -1331,7 +1332,7 @@ double DT::caltri33_ani(double v1[3], double v2[3], double v3[3], double* AniMet
 
 #undef LEN_SQ
 
-	// ÖÊÁ¿¶ÈÁ¿
+	// è´¨é‡åº¦é‡
 	rap = h1 + h2 + h3;
 	if (rap <= 0) return 0.0;
 
@@ -1684,7 +1685,7 @@ int DT::Interpolate_met33_ani(double* m1, double* m2, double* m, double s) {
 //int DT::Interpolate_met33_ani(double* m1, double* m2, double* m, double s) {
 //	constexpr double EPS = 1e-12;
 //
-//	// ¹¹ÔìÁ½¸ö 3x3 ¶Ô³ÆÕÅÁ¿¾ØÕó
+//	// æ„é€ ä¸¤ä¸ª 3x3 å¯¹ç§°å¼ é‡çŸ©é˜µ
 //	Eigen::Matrix3d M1, M2;
 //	M1 << m1[0], m1[1], m1[2],
 //		m1[1], m1[3], m1[4],
@@ -1694,7 +1695,7 @@ int DT::Interpolate_met33_ani(double* m1, double* m2, double* m, double s) {
 //		m2[1], m2[3], m2[4],
 //		m2[2], m2[4], m2[5];
 //
-//	// M1 µÄÌØÕ÷·Ö½â
+//	// M1 çš„ç‰¹å¾åˆ†è§£
 //	Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> solverM1(M1);
 //	if (solverM1.info() != Eigen::Success) return 0;
 //
@@ -1704,14 +1705,14 @@ int DT::Interpolate_met33_ani(double* m1, double* m2, double* m, double s) {
 //	for (int i = 0; i < 3; ++i)
 //		if (lambda[i] < EPS) return 0;
 //
-//	// ¼ÆËã is = P * diag(1/sqrt(lambda)) * P^T
+//	// è®¡ç®— is = P * diag(1/sqrt(lambda)) * P^T
 //	Eigen::Matrix3d LambdaInvSqrt = lambda.cwiseSqrt().cwiseInverse().asDiagonal();
 //	Eigen::Matrix3d is = P * LambdaInvSqrt * P.transpose();
 //
 //	// isnis = is * M2 * is
 //	Eigen::Matrix3d isnis = is * M2 * is;
 //
-//	// ¶Ô isnis ½øĞĞÌØÕ÷·Ö½â
+//	// å¯¹ isnis è¿›è¡Œç‰¹å¾åˆ†è§£
 //	Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> solverIsnis(isnis);
 //	if (solverIsnis.info() != Eigen::Success) return 0;
 //	Eigen::Matrix3d Q = solverIsnis.eigenvectors();
@@ -1725,20 +1726,20 @@ int DT::Interpolate_met33_ani(double* m1, double* m2, double* m, double s) {
 //		mu[i] = mu[i] / dd;
 //	}
 //
-//	// ¹¹Ôì P = is * Q
+//	// æ„é€  P = is * Q
 //	Eigen::Matrix3d Pfull = is * Q;
 //
-//	// ÇóÄæ
+//	// æ±‚é€†
 //	Eigen::Matrix3d PfullInv;
 //	bool invertible;
 //	double det;
 //	Pfull.computeInverseWithCheck(PfullInv, invertible, det);
 //	if (!invertible) return 0;
 //
-//	// ²åÖµºóµÄÕÅÁ¿£ºP^{-T} * diag(mu) * P^{-1}
+//	// æ’å€¼åçš„å¼ é‡ï¼šP^{-T} * diag(mu) * P^{-1}
 //	Eigen::Matrix3d M = PfullInv.transpose() * mu.asDiagonal() * PfullInv;
 //
-//	// ×ª»»Îª¶Ô³ÆÕÅÁ¿µÄÑ¹Ëõ¸ñÊ½
+//	// è½¬æ¢ä¸ºå¯¹ç§°å¼ é‡çš„å‹ç¼©æ ¼å¼
 //	m[0] = M(0, 0);
 //	m[1] = M(0, 1);
 //	m[2] = M(0, 2);
@@ -2136,21 +2137,21 @@ void DT::calBarycenter(int i, double* pnt) {
 	return;
 }
 void DT::distanceToPlane(double p1[3], double p2[3], double p3[3], double p4[3], double& dis) {
-	// ¼ÆËãÆ½Ãæ·¨ÏòÁ¿£¨p1p2ºÍp1p3µÄ²æ»ı£©
-	double v1[3] = { p2[0] - p1[0], p2[1] - p1[1], p2[2] - p1[2] }; // ÏòÁ¿p1p2
-	double v2[3] = { p3[0] - p1[0], p3[1] - p1[1], p3[2] - p1[2] }; // ÏòÁ¿p1p3
-	double normal[3]; // Æ½Ãæ·¨ÏòÁ¿
+	// è®¡ç®—å¹³é¢æ³•å‘é‡ï¼ˆp1p2å’Œp1p3çš„å‰ç§¯ï¼‰
+	double v1[3] = { p2[0] - p1[0], p2[1] - p1[1], p2[2] - p1[2] }; // å‘é‡p1p2
+	double v2[3] = { p3[0] - p1[0], p3[1] - p1[1], p3[2] - p1[2] }; // å‘é‡p1p3
+	double normal[3]; // å¹³é¢æ³•å‘é‡
 
-	// ²æ»ı¼ÆËã
+	// å‰ç§¯è®¡ç®—
 	cross(v1, v2, normal);
 
-	// ¼ÆËãÆ½Ãæ·½³Ì Ax + By + Cz + D = 0 ÖĞµÄ A, B, C, D
+	// è®¡ç®—å¹³é¢æ–¹ç¨‹ Ax + By + Cz + D = 0 ä¸­çš„ A, B, C, D
 	double A = normal[0];
 	double B = normal[1];
 	double C = normal[2];
 	double D = -(A * p1[0] + B * p1[1] + C * p1[2]);
 
-	// ¼ÆËãµãp4µ½Æ½ÃæµÄ¾àÀë
+	// è®¡ç®—ç‚¹p4åˆ°å¹³é¢çš„è·ç¦»
 	dis = std::fabs(A * p4[0] + B * p4[1] + C * p4[2] + D) / std::sqrt(A * A + B * B + C * C);
 	return;
 }
@@ -2173,27 +2174,27 @@ double DT::segmentSegmentDistance(double* p1, double* q1, double* p2, double* q2
 	double sc, sN, sD = D;
 	double tc, tN, tD = D;
 
-	// Á½ÌõÏß¶Î¶¼ÍË»¯³Éµã
+	// ä¸¤æ¡çº¿æ®µéƒ½é€€åŒ–æˆç‚¹
 	if (a < EPS && c < EPS) {
 		return distance(p1, p2);
 	}
 
-	// µÚÒ»ÌõÍË»¯³Éµã
+	// ç¬¬ä¸€æ¡é€€åŒ–æˆç‚¹
 	if (a < EPS) {
 		sc = 0.0;
 		tc = (c < EPS ? 0.0 : e / c);
 		tc = std::max(0.0, std::min(1.0, tc));
 	}
-	// µÚ¶şÌõÍË»¯³Éµã
+	// ç¬¬äºŒæ¡é€€åŒ–æˆç‚¹
 	else if (c < EPS) {
 		tc = 0.0;
 		sc = -d / a;
 		sc = std::max(0.0, std::min(1.0, sc));
 	}
 	else {
-		// Ò»°ãÇé¿ö
+		// ä¸€èˆ¬æƒ…å†µ
 		if (D < EPS) {
-			// ½üºõÆ½ĞĞ
+			// è¿‘ä¹å¹³è¡Œ
 			sN = 0.0;
 			sD = 1.0;
 			tN = e;
@@ -2330,18 +2331,18 @@ void DT::addRandomP(double x, double y, double z, int n) {
 	return;
 }
 
-//void DT::export_ring_csv_min(int iNod, const double oldpos[3], int mode /*ÕûĞÍ±êÖ¾£¬±ãÓÚÀ©Õ¹*/) {
+//void DT::export_ring_csv_min(int iNod, const double oldpos[3], int mode /*æ•´å‹æ ‡å¿—ï¼Œä¾¿äºæ‰©å±•*/) {
 //	return;
-//	// 0) ĞÂ¾ÉÎ»ÒÆ£¨ÓÃµ±Ç°½Úµã×ø±ê×ö newpos£©
+//	// 0) æ–°æ—§ä½ç§»ï¼ˆç”¨å½“å‰èŠ‚ç‚¹åæ ‡åš newposï¼‰
 //	const double newpos[3] = { Nodes[iNod].pt[0], Nodes[iNod].pt[1], Nodes[iNod].pt[2] };
 //	const double disp[3] = { newpos[0] - oldpos[0], newpos[1] - oldpos[1], newpos[2] - oldpos[2] };
 //
-//	// 1) È¡ÒÔ iNod Îª¶¥µãµÄËÄÃæÌåÁĞ±í
+//	// 1) å–ä»¥ iNod ä¸ºé¡¶ç‚¹çš„å››é¢ä½“åˆ—è¡¨
 //	std::vector<int> sph;
 //	findSphere(iNod, sph);
 //	const int T = (int)sph.size();
 //
-//	// 2) ÌáÈ¡¶ÔÃæÈıµã£¨È«¾Ö id£©£¬²¢°´¡°Ê×´Î³öÏÖ¡±ÊÕ¼¯Î¨Ò»ÁÚµã£¨²»ÅÅĞò£©
+//	// 2) æå–å¯¹é¢ä¸‰ç‚¹ï¼ˆå…¨å±€ idï¼‰ï¼Œå¹¶æŒ‰â€œé¦–æ¬¡å‡ºç°â€æ”¶é›†å”¯ä¸€é‚»ç‚¹ï¼ˆä¸æ’åºï¼‰
 //	std::vector<std::array<int, 3>> tris_global;
 //	tris_global.reserve(T);
 //
@@ -2363,13 +2364,13 @@ void DT::addRandomP(double x, double y, double z, int n) {
 //		if (seen.insert(gc).second) nbrs.push_back(gc);
 //	}
 //
-//	// £¨¿ÉÑ¡£©Èç¹ûÒÔºóĞèÒª¼¸ºÎÎÈ¶¨ĞÔ£¬¿É°´¾àÀëÅÅĞò£º
+//	// ï¼ˆå¯é€‰ï¼‰å¦‚æœä»¥åéœ€è¦å‡ ä½•ç¨³å®šæ€§ï¼Œå¯æŒ‰è·ç¦»æ’åºï¼š
 //	// auto dist2 = [&](int nid){ double dx=Nodes[nid].pt[0]-oldpos[0], dy=..., dz=...; return dx*dx+dy*dy+dz*dz; };
 //	// std::sort(nbrs.begin(), nbrs.end(), [&](int a,int b){ return dist2(a) < dist2(b); });
 //
 //	const int P = (int)nbrs.size();
 //
-//	// 3) ¾Ö²¿³ß¶È s = ÁÚ¾àÖĞÎ»Êı£¨Å·ÊÏ£©£¬ÏÂÏŞ±£»¤
+//	// 3) å±€éƒ¨å°ºåº¦ s = é‚»è·ä¸­ä½æ•°ï¼ˆæ¬§æ°ï¼‰ï¼Œä¸‹é™ä¿æŠ¤
 //	auto dist = [&](int nid)->double {
 //		double dx = Nodes[nid].pt[0] - oldpos[0];
 //		double dy = Nodes[nid].pt[1] - oldpos[1];
@@ -2385,33 +2386,33 @@ void DT::addRandomP(double x, double y, double z, int n) {
 //		s = std::max(d[d.size() / 2], 1e-12);
 //	}
 //
-//	if (s < 1e-4) return;  // ±ÜÃâ¹éÒ»»¯±¬Õ¨
-//	if (s > 1.0)  return;  // Í¨³£ s ²»Ó¦´óÓÚ 1
-//	// 4) ¹éÒ»»¯Î»ÒÆ·ù¶È ndisp£¬×÷ÎªÎ¨Ò»µ¼³öÅĞ¾İ
+//	if (s < 1e-4) return;  // é¿å…å½’ä¸€åŒ–çˆ†ç‚¸
+//	if (s > 1.0)  return;  // é€šå¸¸ s ä¸åº”å¤§äº 1
+//	// 4) å½’ä¸€åŒ–ä½ç§»å¹…åº¦ ndispï¼Œä½œä¸ºå”¯ä¸€å¯¼å‡ºåˆ¤æ®
 //	const double disp_norm = std::sqrt(disp[0] * disp[0] + disp[1] * disp[1] + disp[2] * disp[2]);
 //	const double ndisp = disp_norm / s;
 //	if (!(ndisp >= 1e-3 && ndisp <= 1)) {
-//		return;  // ²»µ¼³ö
+//		return;  // ä¸å¯¼å‡º
 //	}
 //
-//	// 4) ½¨Á¢±¾µØË÷ÒıÓ³Éä£¨°´¡°Ê×´Î³öÏÖË³Ğò¡±£©
+//	// 4) å»ºç«‹æœ¬åœ°ç´¢å¼•æ˜ å°„ï¼ˆæŒ‰â€œé¦–æ¬¡å‡ºç°é¡ºåºâ€ï¼‰
 //	std::unordered_map<int, int> lid; lid.reserve(P * 2);
 //	for (int idx = 0; idx < P; ++idx) lid[nbrs[idx]] = idx + 1;
 //
-//	// 5) Ğ´ CSV£ºmeta + µã±í + Èı½ÇÃæ±í
+//	// 5) å†™ CSVï¼šmeta + ç‚¹è¡¨ + ä¸‰è§’é¢è¡¨
 //	std::string fname = "E:\\SmoothTest\\1\\vol_" + std::to_string(smid++) + ".csv";
 //	std::ofstream fout(fname);
 //	if (!fout.is_open()) return;
 //
 //	fout << std::fixed << std::setprecision(10);
 //
-//	// meta£ºÎ»ÒÆÓÃ¹éÒ»»¯±êÇ©£»Ô­µãÊÓÎª (0,0,0)
+//	// metaï¼šä½ç§»ç”¨å½’ä¸€åŒ–æ ‡ç­¾ï¼›åŸç‚¹è§†ä¸º (0,0,0)
 //	const double ndx = disp[0] / s, ndy = disp[1] / s, ndz = disp[2] / s;
 //	fout << "type,mode,dx,dy,dz,s,P,T\n";
 //	fout << "meta," << mode << "," << ndx << "," << ndy << "," << ndz << ","
 //		<< s << "," << P << "," << T << "\n";
 //
-//	// µã±í£ºÏà¶Ô oldpos ²¢³ıÒÔ s£»Ë÷Òı 1..P
+//	// ç‚¹è¡¨ï¼šç›¸å¯¹ oldpos å¹¶é™¤ä»¥ sï¼›ç´¢å¼• 1..P
 //	fout << "type,idx,vx,vy,vz\n";
 //	for (int idx = 0; idx < P; ++idx) {
 //		int nid = nbrs[idx];
@@ -2421,7 +2422,7 @@ void DT::addRandomP(double x, double y, double z, int n) {
 //		fout << "pt," << (idx + 1) << "," << vx << "," << vy << "," << vz << "\n";
 //	}
 //
-//	// Èı½ÇÃæ±í£ºÓÃ±¾µØµãË÷Òı±íÊ¾£¬ÍØÆË±£³ÖÓë±éÀúË³ĞòÒ»ÖÂ
+//	// ä¸‰è§’é¢è¡¨ï¼šç”¨æœ¬åœ°ç‚¹ç´¢å¼•è¡¨ç¤ºï¼Œæ‹“æ‰‘ä¿æŒä¸éå†é¡ºåºä¸€è‡´
 //	fout << "type,ia,ib,ic\n";
 //	for (const auto& tri : tris_global) {
 //		int ia = lid.at(tri[0]);
@@ -2557,9 +2558,9 @@ void DT::outTempMesh(std::string filename) {
 	//			fprintf(outFile, "%lf\n", PS[i]);
 	//	}
 
-	//	// AniSol: Êä³öÔ­Ê¼ 6 ·ÖÁ¿
+	//	// AniSol: è¾“å‡ºåŸå§‹ 6 åˆ†é‡
 	//	if (!AniSol.empty()) {
-	//			// ·½Ê½1£ºÊä³öÎª 6 ·ÖÁ¿ field
+	//			// æ–¹å¼1ï¼šè¾“å‡ºä¸º 6 åˆ†é‡ field
 	//		fprintf(outFile, "FIELD FieldData 1\n");
 	//		fprintf(outFile, "AniSol 6 %ld double\n", V.size());
 	//		for (int i = 0; i < (int)mesh.V.size(); i++) {
@@ -2568,7 +2569,7 @@ void DT::outTempMesh(std::string filename) {
 	//				AniSol[i][3], AniSol[i][4], AniSol[i][5]);
 	//		}
 
-	//		// ·½Ê½2£ºÊä³öÎªÍêÕû 3x3 tensor£¬±ãÓÚ ParaView Ê¹ÓÃ
+	//		// æ–¹å¼2ï¼šè¾“å‡ºä¸ºå®Œæ•´ 3x3 tensorï¼Œä¾¿äº ParaView ä½¿ç”¨
 	//		fprintf(outFile, "TENSORS AniMetric double\n");
 	//		for (int i = 0; i < (int)mesh.V.size(); i++) {
 	//			const double m11 = AniSol[i][0];
@@ -2787,10 +2788,10 @@ void DT::spdlogoutfile(bool outlogfile) {
         << "_" << std::hex << reinterpret_cast<uintptr_t>(this)
 		<< ".log";
 
-	// ÖÕ¶ËÊä³ö
+	// ç»ˆç«¯è¾“å‡º
 	auto console_sink = std::make_shared<spdlog::sinks::stdout_color_sink_mt>();
 
-	// ÎÄ¼şÊä³ö£¬true ±íÊ¾¸²¸ÇÍ¬ÃûÎÄ¼ş
+	// æ–‡ä»¶è¾“å‡ºï¼Œtrue è¡¨ç¤ºè¦†ç›–åŒåæ–‡ä»¶
 	auto file_sink = std::make_shared<spdlog::sinks::basic_file_sink_mt>(
 		filename.str(),
 		true
@@ -2899,13 +2900,13 @@ uint64_t DT::getFreeMemory() {
 		return static_cast<uint64_t>(memStatus.ullAvailPhys);
 	}
 	else {
-		// »ñÈ¡ÄÚ´æĞÅÏ¢Ê§°Ü£¬¿ÉÒÔ¼ÇÂ¼ÈÕÖ¾»ò´¦Àí´íÎó
+		// è·å–å†…å­˜ä¿¡æ¯å¤±è´¥ï¼Œå¯ä»¥è®°å½•æ—¥å¿—æˆ–å¤„ç†é”™è¯¯
 		return 0;
 	}
 #else
 	std::ifstream meminfo("/proc/meminfo");
 	if (!meminfo.is_open()) {
-		// ÎŞ·¨´ò¿ª /proc/meminfo£¬¿ÉÄÜ²»ÊÇ Linux ÏµÍ³
+		// æ— æ³•æ‰“å¼€ /proc/meminfoï¼Œå¯èƒ½ä¸æ˜¯ Linux ç³»ç»Ÿ
 		return 0;
 	}
 
@@ -2914,7 +2915,7 @@ uint64_t DT::getFreeMemory() {
 
 	while (std::getline(meminfo, line)) {
 		if (line.find("MemAvailable:") == 0) {
-			// ÌáÈ¡Êı×Ö²¿·Ö
+			// æå–æ•°å­—éƒ¨åˆ†
 			size_t pos = line.find_first_of("0123456789");
 			if (pos != std::string::npos) {
 				availableMemoryKB = std::stoull(line.substr(pos));
@@ -2925,14 +2926,14 @@ uint64_t DT::getFreeMemory() {
 
 	meminfo.close();
 
-	// ½« KB ×ª»»Îª Bytes
+	// å°† KB è½¬æ¢ä¸º Bytes
 	return availableMemoryKB * 1024;
 #endif
 }
 
 void DT::printMemoryUsage() {
 #ifdef _WIN32
-	// Windows ÏµÍ³»ñÈ¡ÄÚ´æÊ¹ÓÃÇé¿ö
+	// Windows ç³»ç»Ÿè·å–å†…å­˜ä½¿ç”¨æƒ…å†µ
 	PROCESS_MEMORY_COUNTERS_EX pmc;
 	if (GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*)&pmc, sizeof(pmc))) {
 		SIZE_T usedMemory = pmc.WorkingSetSize;
@@ -2952,12 +2953,12 @@ void DT::printMemoryUsage() {
 		}
 	}
 #else
-	// »ñÈ¡µ±Ç°³ÌĞòÊ¹ÓÃµÄÄÚ´æ
+	// è·å–å½“å‰ç¨‹åºä½¿ç”¨çš„å†…å­˜
 	struct rusage usage;
 	getrusage(RUSAGE_SELF, &usage);
-	double usedMemoryGB = usage.ru_maxrss / 1024.0 / 1024.0; // ru_maxrss ÒÔ KB Îªµ¥Î»
+	double usedMemoryGB = usage.ru_maxrss / 1024.0 / 1024.0; // ru_maxrss ä»¥ KB ä¸ºå•ä½
 
-	// »ñÈ¡ÏµÍ³µÄ×ÜÄÚ´æºÍ¿ÉÓÃÄÚ´æ
+	// è·å–ç³»ç»Ÿçš„æ€»å†…å­˜å’Œå¯ç”¨å†…å­˜
 	std::ifstream meminfo("/proc/meminfo");
 	std::string line;
 	long long totalMemory = 0, availableMemory = 0;
@@ -3040,9 +3041,22 @@ void MeshStageLog::finish(size_t finalTets) noexcept {
         if (summary == MeshStageSummary::MeshChange)
             mesh.meshLogger->log(level, "{}: time={:.6f}s tets={}->{} speed={:.3f} W/s",
                 name, seconds, initialTets, finalTets, speed);
-        else
-            mesh.meshLogger->log(level, "{}: time={:.6f}s tets={} speed={:.3f} W/s",
-                name, seconds, finalTets, speed);
+        else {
+            size_t finalPoints = 0;
+            std::vector<unsigned char> seen(mesh.Nodes.size(), 0);
+            for (int t = 0; t < static_cast<int>(mesh.Elems.size()); ++t) {
+                if (mesh.isDelEle(t) || mesh.isvirtualtet(t) || mesh.ishulltet(t)) continue;
+                for (int j = 0; j < 4; ++j) {
+                    const int v = mesh.Elems[t].form[j];
+                    if (v >= 0 && v < static_cast<int>(seen.size()) && !seen[v]) {
+                        seen[v] = 1;
+                        ++finalPoints;
+                    }
+                }
+            }
+            mesh.meshLogger->log(level, "{}: time={:.6f}s points={} tets={} speed={:.3f} W/s",
+                name, seconds, finalPoints, finalTets, speed);
+        }
     } catch (...) {
         // Diagnostics must not replace an algorithm exception during unwinding.
     }

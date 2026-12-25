@@ -4,7 +4,7 @@
 
 using namespace dt;
 
-// A bounded fallback only for quality-repair insertion. Planning and SUS trials
+// A bounded fallback only for quality-repair insertion. Planning and smoothing trials
 // touch a small private star, never the host's nodes, cells or quality cache.
 bool DT::rescueInteriorPlan(BWPlan& plan, int seed, int& plansLeft, int& smoothLeft,
     double longestEdge, InteriorRepairAllowance* allowance, unsigned* rejection) {
@@ -13,6 +13,7 @@ bool DT::rescueInteriorPlan(BWPlan& plan, int seed, int& plansLeft, int& smoothL
     const size_t cellBudget=allowance?allowance->cells:topologyInteriorCellBudget;
     auto reject = [&](unsigned flag) { if (rejection) *rejection |= flag; return false; };
     if (improve_Metric == 8 || (searchBudget == 0 && smoothBudget == 0)) return reject(1);
+    const bool skew = improve_Metric == VOLUME_SKEWNESS_METRIC;
     const BWRequest original = plan.request;
     std::array<double,3> center{};
     std::vector<int> vertices;
@@ -60,6 +61,15 @@ bool DT::rescueInteriorPlan(BWPlan& plan, int seed, int& plansLeft, int& smoothL
             std::find(plan.cavity.begin(),plan.cavity.end(),seed)==plan.cavity.end()) return reject(2);
         const size_t growth=plan.faces.size()>plan.cavity.size()?plan.faces.size()-plan.cavity.size():0;
         if (growth>cellBudget) return reject(1);
+        // The volume-only BW plan already passed geometric validation.
+        // Keep the original inward offset search, without a shape objective.
+        if (skew) {
+            for (int t:plan.cavity)
+                if (isvirtualtet(t)||ishulltet(t)||Elems[t].geo!=region) return false;
+            for (const auto& face:plan.faces) if (face.geo!=region) return false;
+            ++topologyInteriorRescued;
+            return true;
+        }
         double floor=DBL_MAX,oldA=DBL_MAX,oldJ=DBL_MAX;
         for (int t:plan.cavity) {
             if (isvirtualtet(t)||ishulltet(t)||Elems[t].geo!=region) return false;
@@ -74,7 +84,7 @@ bool DT::rescueInteriorPlan(BWPlan& plan, int seed, int& plansLeft, int& smoothL
             if (f.geo!=region || !(GEOM_FUNC::orient3d(plan.request.point.data(),
                 Nodes[f.vertices[0]].pt,Nodes[f.vertices[2]].pt,Nodes[f.vertices[1]].pt)>0)) return false;
         }
-        // Keep an already good candidate even when SUS does not improve it.
+        // Keep an already good candidate even when smoothing does not improve it.
         const bool rawAccepted=accept(plan.request.point,floor,oldA,oldJ);
         if (useSmooth && smoothLeft>0 && smoothBudget>0) {
             --smoothLeft; --smoothBudget;

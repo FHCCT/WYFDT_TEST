@@ -229,13 +229,16 @@ int dt::DT::smooth_sus(int iNod, double minimumQualityFloor) {
     std::vector<int> sph;
     findSphere(iNod, sph);
     if (sph.empty()) return 0;
-    std::unordered_set<int> neighbors;
+    // One sorted star supplies both the cache key and the maximum distance.
+    std::vector<int> neighborhoodNodes;
+    neighborhoodNodes.reserve(4 * sph.size() + 1);
+    neighborhoodNodes.push_back(iNod);
     for (int t : sph) {
         if (t < 0 || t >= static_cast<int>(Elems.size()) || isDelEle(t) ||
             isvirtualtet(t) || (ghost != -1 && ishulltet(t))) return 0;
         for (int n : Elems[t].form) {
             if (n < 0 || n >= static_cast<int>(Nodes.size()) || isDelNod(n)) return 0;
-            if (n != iNod) neighbors.insert(n);
+            if (n != iNod) neighborhoodNodes.push_back(n);
         }
     }
     // SmoothPass preallocates slots before workers start. Direct serial calls
@@ -244,12 +247,10 @@ int dt::DT::smooth_sus(int iNod, double minimumQualityFloor) {
         susIdleStates.resize(Nodes.size());
     SusIdleState* const idleState = iNod < susIdleStates.size() ? &susIdleStates[iNod] : nullptr;
     std::vector<double> neighborhood;
-    std::vector<int> neighborhoodNodes;
+    std::sort(neighborhoodNodes.begin(), neighborhoodNodes.end());
+    neighborhoodNodes.erase(std::unique(neighborhoodNodes.begin(), neighborhoodNodes.end()),
+                            neighborhoodNodes.end());
     if (idleState) {
-        // Connectivity is exact; each distinct vertex's coordinates occur once.
-        neighborhoodNodes.assign(neighbors.begin(), neighbors.end());
-        neighborhoodNodes.push_back(iNod);
-        std::sort(neighborhoodNodes.begin(), neighborhoodNodes.end());
         neighborhood.reserve(sph.size() * 5 + neighborhoodNodes.size() * 3 + 1);
         for (int t : sph) {
             neighborhood.push_back(t);
@@ -275,7 +276,8 @@ int dt::DT::smooth_sus(int iNod, double minimumQualityFloor) {
     };
     const Vec origin = Eigen::Map<Vec>(Nodes[iNod].pt);
     double scale = 0;
-    for (int n : neighbors) scale = std::max(scale, (Eigen::Map<Vec>(Nodes[n].pt) - origin).norm());
+    for (int n : neighborhoodNodes) if (n != iNod)
+        scale = std::max(scale, (Eigen::Map<Vec>(Nodes[n].pt) - origin).norm());
     if (!(scale > 0) || !std::isfinite(scale)) return 0;
     // Use the same physical-coordinate quality as Elems[].q, not the
     // regularized objective or potentially stale cached qualities.
@@ -312,6 +314,7 @@ int dt::DT::smooth_sus(int iNod, double minimumQualityFloor) {
     const double allowedMinimum = std::min(initialMinQuality, minimumQualityFloor);
     double currentMinQuality = initialMinQuality;
     std::vector<SusTet> tets;
+    tets.reserve(sph.size());
     double minimum = DBL_MAX, mean = 0;
     for (int t : sph) {
         SusTet tet;
@@ -472,7 +475,7 @@ int dt::DT::smooth_sus(int iNod, double minimumQualityFloor) {
 // Quality-driven interior smoothing must enter here, including topology repair.
 // Other legacy metrics retain their previous SUS fallback.
 int dt::DT::smoothInteriorPoint(int iNod, double minimumQualityFloor) {
-    if(improve_Metric==2 || improve_Metric==6)
+    if(improve_Metric==2 || improve_Metric==6 || improve_Metric==VOLUME_SKEWNESS_METRIC)
         return smoothWorstQualityPoints(std::vector<int>(1,iNod),improve_Metric);
     if (optimizationPolicy.enabled) {
         if (iNod < 0 || iNod >= static_cast<int>(Nodes.size()) || iNod == ghost ||
@@ -516,7 +519,7 @@ int dt::DT::smooth_angle(int node, double minimumQualityFloor) {
 
 int dt::DT::smoothWorstQualityPoints(const std::vector<int>& nodes, int metric,
     BoundarySmoothWorkspace* suppliedBoundary) {
-    if(nodes.empty() || (metric!=2 && metric!=6)) return 0;
+    if(nodes.empty() || (metric!=2 && metric!=6 && metric!=VOLUME_SKEWNESS_METRIC)) return 0;
     std::map<int,size_t> member;
     std::vector<Vec> origins;
     std::vector<int> cells;
@@ -587,14 +590,22 @@ int dt::DT::smoothWorstQualityPoints(const std::vector<int>& nodes, int metric,
             scale=std::max(scale,(Vec(Nodes[Elems[t].form[i]].pt)-Vec(Nodes[Elems[t].form[j]].pt)).norm());
     }
     if(!(scale>0) || !std::isfinite(scale)) return 0;
+    struct RealCell {
+        std::array<Vec,4> base;
+        std::array<int,4> moveIdx;
+    };
+    std::vector<RealCell> realCells(cells.size());
     std::vector<detail::MinimaxCell> tets(cells.size());
     for(size_t i=0;i<cells.size();++i) {
         const auto& form=Elems[cells[i]].form;
         Vec anchor(Nodes[form[0]].pt);
         for(int k=0;k<4;++k) if(member.count(form[k])) {anchor=Vec(Nodes[form[k]].pt);break;}
         for(int k=0;k<4;++k) {
-            tets[i].points[k]=(Vec(Nodes[form[k]].pt)-anchor)/scale;
-            tets[i].moving[k]=member.count(form[k])!=0;
+            const auto found=member.find(form[k]);
+            realCells[i].base[k]=Vec(Nodes[form[k]].pt);
+            realCells[i].moveIdx[k]=found==member.end() ? -1 : static_cast<int>(found->second);
+            tets[i].points[k]=(realCells[i].base[k]-anchor)/scale;
+            tets[i].moving[k]=found!=member.end();
         }
     }
     auto point=[&](int node,const Vec& x)->Vec {
@@ -634,18 +645,45 @@ int dt::DT::smoothWorstQualityPoints(const std::vector<int>& nodes, int metric,
     };
     // Real-coordinate verification makes acceptance match the exported mesh,
     // including after normalized displacements are rounded back to doubles.
-    auto actualMinimum=[&](const Vec& x) {
+    size_t actualBad=0;
+    auto evaluateStarSkew=[&](const Vec& x, DT::SkewQuality& sq) -> bool {
+        sq = DT::SkewQuality{};
+        const Vec delta=scale*x;
+        for(size_t i=0;i<realCells.size();++i) {
+            const auto& rc=realCells[i];
+            std::array<Vec,4> p=rc.base;
+            for(int k=0;k<4;++k) if(rc.moveIdx[k]>=0) p[k]=origins[rc.moveIdx[k]]+delta;
+            // volumeSkewQuality checks exact orient3d > 0 on power-of-two scaled coordinates.
+            const double q=volumeSkewQuality(p[0].data(),p[1].data(),p[2].data(),p[3].data());
+            if(!(q>0) || !std::isfinite(q)) return false;
+            sq.addQualityValue(q);
+        }
+        return sq.valid && sq.total>0;
+    };
+    auto actualMinimum=[&](const Vec& x, bool committing) {
+        actualBad=0;
         double worst=DBL_MAX;std::vector<double> angles;
-        for(int t:cells) {
-            const auto& form=Elems[t].form;
-            std::array<Vec,4> p={{point(form[0],x),point(form[1],x),point(form[2],x),point(form[3],x)}};
-            if(!(GEOM_FUNC::orient3d(p[0].data(),p[1].data(),p[3].data(),p[2].data())>0)) return -DBL_MAX;
+        const Vec delta=scale*x;
+        for(size_t i=0;i<cells.size();++i) {
+            const int t=cells[i];
+            const auto& rc=realCells[i];
+            std::array<Vec,4> p=rc.base;
+            for(int k=0;k<4;++k) if(rc.moveIdx[k]>=0) p[k]=origins[rc.moveIdx[k]]+delta;
             double q=0;
-            if(metric==2) {
-                double high;
-                if(!CalDihedral(p[0].data(),p[1].data(),p[3].data(),p[2].data(),q,high,angles,true)) return -DBL_MAX;
-            } else q=ScaledJacobian(p[0].data(),p[1].data(),p[2].data(),p[3].data());
-            if(!(q>0) || !std::isfinite(q)) return -DBL_MAX;
+            if(metric==VOLUME_SKEWNESS_METRIC) {
+                q=volumeSkewQuality(p[0].data(),p[1].data(),p[2].data(),p[3].data());
+                if(!(q>0) || !std::isfinite(q)) return -DBL_MAX;
+                if(exceedsSkewnessLimit(q)) ++actualBad;
+                if(committing && !skewRelaxedLocal && exceedsSkewnessLimit(q) && !exceedsSkewnessLimit(Elems[t].q))
+                    return -DBL_MAX;
+            } else {
+                if(!(GEOM_FUNC::orient3d(p[0].data(),p[1].data(),p[3].data(),p[2].data())>0)) return -DBL_MAX;
+                if(metric==2) {
+                    double high;
+                    if(!CalDihedral(p[0].data(),p[1].data(),p[3].data(),p[2].data(),q,high,angles,true)) return -DBL_MAX;
+                } else q=ScaledJacobian(p[0].data(),p[1].data(),p[2].data(),p[3].data());
+                if(!(q>0) || !std::isfinite(q)) return -DBL_MAX;
+            }
             worst=std::min(worst,q);
         }
         return worst;
@@ -654,13 +692,24 @@ int dt::DT::smoothWorstQualityPoints(const std::vector<int>& nodes, int metric,
     std::vector<double> values,candidateValues;
     std::vector<Vec> gradients,unused,active;
     values.reserve(tets.size()*6);gradients.reserve(tets.size()*6);candidateValues.reserve(tets.size()*6);
-    const double initial=actualMinimum(x);
+    const double initial=actualMinimum(x,false);
+    // Earlier colors may already have repaired all incident cells.
+    if(metric==VOLUME_SKEWNESS_METRIC && !skewRelaxedLocal && !exceedsSkewnessLimit(initial)) return 0;
     if(!(initial>0)) return 0;
+    DT::SkewQuality initialSkew;
+    if(metric==VOLUME_SKEWNESS_METRIC) {
+        if(!evaluateStarSkew(x,initialSkew)) return 0;
+    }
     double worst=initial;int smallProgress=0;
+    const bool isSkew = metric==VOLUME_SKEWNESS_METRIC;
+    const int maxIters = isSkew ? (skewRelaxedLocal ? 10 : 28) : 12;
+    const double progressTol = isSkew ? (skewRelaxedLocal ? 1e-5 : 1e-7) : 1e-5;
+    const int maxSmallProgress = isSkew ? (skewRelaxedLocal ? 2 : 3) : 2;
+    int minimaxSteps = 0;
     // Klingner/Stellar-style nonsmooth max-min smoothing: active gradients,
     // closest convex-hull point, inactive-function intersection, then line search.
     // The 12 local iterations and 24 backtracks match the prior angle solver.
-    for(int iteration=0;iteration<12;++iteration) {
+    for(int iteration=0;iteration<maxIters;++iteration) {
         const double current=evaluate(x,true,values,gradients);
         if(!(current>0)) break;
         Vec direction=Vec::Zero();double rate=0,activeBand=0;
@@ -693,15 +742,124 @@ int dt::DT::smoothWorstQualityPoints(const std::vector<int>& nodes, int metric,
             next=projection*(x+step*direction);
             if(!boundaryValid(next)) continue;
             nextWorst=evaluate(next,false,candidateValues,unused);
-            if(nextWorst>current+tolerance && nextWorst-current>=.1*step*rate) {accepted=true;break;}
+            if(nextWorst>current+tolerance && nextWorst-current>=.1*step*rate) {
+                if(isSkew && !skewRelaxedLocal) {
+                    DT::SkewQuality candSkew;
+                    if(!evaluateStarSkew(next,candSkew)) continue;
+                    // Allow temporary intermediate moves that do not increase bad count
+                    // or create extreme cells while strictly raising the minimum quality.
+                    if(candSkew.nBad>initialSkew.nBad || candSkew.nExtreme>initialSkew.nExtreme) continue;
+                    if(!(1.0-candSkew.worst > initial)) continue;
+                }
+                accepted=true;break;
+            }
         }
         if(!accepted) break;
-        smallProgress=nextWorst-current<1e-5 ? smallProgress+1 : 0;
-        x=next;worst=nextWorst;
-        if(smallProgress>=2 || step<1e-10) break;
+        smallProgress=nextWorst-current<progressTol ? smallProgress+1 : 0;
+        x=next;worst=nextWorst;++minimaxSteps;
+        if(isSkew && !skewRelaxedLocal && !exceedsSkewnessLimit(worst)) break;
+        if(smallProgress>=maxSmallProgress || step<1e-10) break;
+    }
+    // Relaxed intermediate local smoothing already ran analytical minimax above;
+    // only run pattern/gradient refinement in strict mode when bad cells remain,
+    // or in relaxed mode if minimax stalled immediately on a bad star.
+    const bool runPatternRefine = isSkew && nodes.size()==1 && faces.empty() && normals.empty() &&
+        ((!skewRelaxedLocal && exceedsSkewnessLimit(worst)) ||
+         (skewRelaxedLocal && minimaxSteps==0 && exceedsSkewnessLimit(worst)));
+    if(runPatternRefine) {
+        DT::SkewQuality bestSq;
+        if(evaluateStarSkew(x,bestSq)) {
+            auto acceptsCandidate = [&](const DT::SkewQuality& cand) -> bool {
+                if(!cand.valid || cand.total==0) return false;
+                if(skewRelaxedLocal) {
+                    if(cand.nExtreme > bestSq.nExtreme) return false;
+                    if(cand.worst < bestSq.worst - 1e-9) return true;
+                    if(cand.worst <= bestSq.worst + 1e-12 &&
+                       (cand.nBad < bestSq.nBad ||
+                        cand.excessEnergy < bestSq.excessEnergy - 1e-12 * std::max(1.0, bestSq.excessEnergy)))
+                        return true;
+                    return false;
+                }
+                return DT::isBetterSkewQuality(bestSq, cand);
+            };
+            static const std::array<Vec,6> axisDirs = {{
+                Vec(1,0,0), Vec(-1,0,0), Vec(0,1,0), Vec(0,-1,0), Vec(0,0,1), Vec(0,0,-1)
+            }};
+            double patStep = 0.16;
+            const int maxPatRounds = skewRelaxedLocal ? 2 : 8;
+            const double minPatStep = skewRelaxedLocal ? 1e-2 : 2e-4;
+            for(int round=0; round<maxPatRounds && patStep>minPatStep; ++round) {
+                if(!skewRelaxedLocal && bestSq.nBad == 0) break;
+                bool improved = false;
+                if(evaluate(x,true,values,gradients)>0) {
+                    size_t worstIdx = 0;
+                    Vec sumBadGrad = Vec::Zero();
+                    for(size_t k=0;k<values.size();++k) {
+                        if(values[k] < values[worstIdx]) worstIdx = k;
+                        if(exceedsSkewnessLimit(values[k]) && gradients[k].allFinite()) {
+                            const double ex = (1.0 - values[k]) - skewnessLimit();
+                            sumBadGrad += (2.0 * ex) * gradients[k];
+                        }
+                    }
+                    std::array<Vec,2> gdirs = {{gradients[worstIdx], sumBadGrad}};
+                    for(const Vec& gd : gdirs) {
+                        const double gn = gd.norm();
+                        if(!(gn > 1e-12) || !gd.allFinite()) continue;
+                        const Vec dir = gd / gn;
+                        for(double s = patStep; s >= patStep * 0.25; s *= 0.5) {
+                            const Vec cand = x + s * dir;
+                            DT::SkewQuality csq;
+                            if(evaluateStarSkew(cand, csq) && acceptsCandidate(csq)) {
+                                x = cand; bestSq = csq; improved = true; break;
+                            }
+                        }
+                    }
+                }
+                if(!improved && !skewRelaxedLocal) {
+                    for(const Vec& dir : axisDirs) {
+                        const Vec cand = x + patStep * dir;
+                        DT::SkewQuality csq;
+                        if(evaluateStarSkew(cand, csq) && acceptsCandidate(csq)) {
+                            x = cand; bestSq = csq; improved = true;
+                        }
+                    }
+                }
+                if(!improved) patStep *= 0.5;
+            }
+            if(!skewRelaxedLocal && bestSq.nBad > 1 && evaluate(x,true,values,gradients)>0) {
+                const Vec start = x;
+                for(size_t i=0;i<values.size();++i) {
+                    if(!exceedsSkewnessLimit(values[i]) || gradients[i].norm()<1e-12) continue;
+                    const Vec direction=gradients[i].normalized();
+                    for(double step=.25;step>1e-4;step*=.5) {
+                        const Vec next=start+step*direction;
+                        DT::SkewQuality csq;
+                        if(evaluateStarSkew(next,csq) && DT::isBetterSkewQuality(bestSq,csq)) {
+                            x=next; bestSq=csq;
+                        }
+                    }
+                }
+            }
+            worst = 1.0 - bestSq.worst;
+        }
     }
     const double tolerance=std::max(1e-12,1e-10*std::abs(initial));
-    if(!(worst>initial+tolerance) || !boundaryValid(x) || !(actualMinimum(x)>initial+tolerance)) return 0;
+    if(isSkew) {
+        DT::SkewQuality finalSkew;
+        if(!boundaryValid(x) || !evaluateStarSkew(x,finalSkew)) return 0;
+        if(skewRelaxedLocal) {
+            if(finalSkew.nExtreme > initialSkew.nExtreme) return 0;
+            if(!(finalSkew.worst < initialSkew.worst - 1e-9 ||
+                 (finalSkew.worst <= initialSkew.worst + 1e-12 &&
+                  (finalSkew.nBad < initialSkew.nBad ||
+                   finalSkew.excessEnergy < initialSkew.excessEnergy - 1e-12 * std::max(1.0, initialSkew.excessEnergy)))))
+                return 0;
+        } else {
+            if(!DT::isBetterSkewQuality(initialSkew, finalSkew)) return 0;
+        }
+    } else {
+        if(!boundaryValid(x) || !(worst>initial+tolerance) || !(actualMinimum(x,true)>initial+tolerance)) return 0;
+    }
     for(size_t i=0;i<nodes.size();++i) {
         const Vec result=origins[i]+scale*x;
         for(int axis=0;axis<3;++axis) Nodes[nodes[i]].pt[axis]=result[axis];

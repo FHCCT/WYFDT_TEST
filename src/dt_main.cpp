@@ -34,7 +34,7 @@ int main(int argc, char* argv[]) {
 	app.add_option("--diglayer", args.layer, "Dig layer idx,1  (int)");
 	app.add_option("--digbnd", args.hole_bnd_vec, "Dig hole boundary idx,1  (int)");
 	app.add_option("--refine", args.refine, "If refine mesh. (int, optional, int:1)");
-	app.add_option("--optlevel", args.optlevel, "Mesh improvement level. (int, optional, int:2)");
+	app.add_option("--optlevel", args.optlevel, "Mesh improvement level (default:3). 99: only volume skewness > 0.9, up to optloop rounds; ignores optTh and angle triggers.");
 	app.add_option("--optloop", args.optloop, "Mesh improvement rounds (default:5, adptype 2:3)");
 	app.add_option("--optanglestrict", args.optanglestrict, "Minimum dihedral insertion threshold in degrees (default:1). optlevel 5: >0 enables Q<0.01 tail repair; 0 keeps pure flips/smoothing. Other levels: 0 disables only the angle trigger (SJ<1e-5 still triggers).");
 	app.add_option("--optTh", args.optTh, "Worst-quality fraction per optimization round, in [0,1] (default:0.2, adptype 2:0.5)")->check(CLI::Range(0.0, 1.0));

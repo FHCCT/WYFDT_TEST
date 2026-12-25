@@ -649,13 +649,17 @@ bool pairBWBoundary(BWPlan& p) {
     return true;
 }
 
-BWStatus prepareBWFill(DT& m, BWPlan& p, bool checkInitialVisibility) {
+BWStatus prepareBWFill(DT& m, BWPlan& p, bool checkInitialVisibility, bool* visibilityFailed) {
     if (p.status != BWStatus::Ready) return p.status;
     if (p.request.info == 3) {
         if (p.request.initShell > static_cast<int>(p.workingCavity.size())) return p.status = BWStatus::Rejected;
         for (int i = 0; i < p.request.initShell; ++i)
             if (p.workingCavity[i] == -1) return p.status = BWStatus::Rejected;
     }
+    const bool volumeOnly = p.request.acceptance == BWAcceptance::VolumeOnly;
+    const bool optimizing = !volumeOnly && m.improve_step && p.request.info != 0;
+    const bool checkFastRefineQuality = checkInitialVisibility && !volumeOnly && !optimizing && p.request.info == 2;
+    bool allPassedFastQuality = checkFastRefineQuality;
     for (size_t i = 0; i < p.workingCavity.size(); ++i) {
         const int tet = p.workingCavity[i];
         if (tet == -1) continue;
@@ -674,19 +678,49 @@ BWStatus prepareBWFill(DT& m, BWPlan& p, bool checkInitialVisibility) {
             int ia, ib, ic, id;
             DNC(face, ia, ib, ic, id);
             int b = m.Elems[tet].form[ib], c = m.Elems[tet].form[ic], d = m.Elems[tet].form[id];
+            const int geo = m.Elems[tet].geo;
             if (checkInitialVisibility) {
                 // Ordinary Delaunay cavities are already star-shaped. Check
                 // while copying each boundary face; degeneracies fall back to
                 // the existing adjustment, including its volume threshold.
-                if (f.outside >= 0 && (p.tetInfo[f.outside] & cavityFlag)) return p.status = BWStatus::Rejected;
-                if (b != m.ghost && c != m.ghost && d != m.ghost &&
-                    (p.request.midpointOnFace(b, d, c) ||
-                    GEOM_FUNC::orient3d(p.request.point.data(), m.Nodes[b].pt, m.Nodes[d].pt, m.Nodes[c].pt) <= m.minVolume_bw))
+                if (f.outside >= 0 && (p.tetInfo[f.outside] & cavityFlag)) {
+                    if (visibilityFailed) *visibilityFailed = true;
                     return p.status = BWStatus::Rejected;
+                }
+                if (b != m.ghost && c != m.ghost && d != m.ghost) {
+                    if (p.request.midpointOnFace(b, d, c)) {
+                        if (visibilityFailed) *visibilityFailed = true;
+                        return p.status = BWStatus::Rejected;
+                    }
+                    const double* pt = p.request.point.data();
+                    const double* pb = m.Nodes[b].pt;
+                    const double* pc = m.Nodes[c].pt;
+                    const double* pd = m.Nodes[d].pt;
+                    const double vol = GEOM_FUNC::orient3d(const_cast<double*>(pt),
+                        const_cast<double*>(pb), const_cast<double*>(pd), const_cast<double*>(pc));
+                    if (vol <= m.minVolume_bw) {
+                        if (visibilityFailed) *visibilityFailed = true;
+                        return p.status = BWStatus::Rejected;
+                    }
+                    // Scale-invariant lower bound for quality_sus >= 1e-8 (54*vol^2 >= 1e-24*norm^3).
+                    // Any borderline face clears allPassedFastQuality and falls back to exact quality_sus.
+                    if (allPassedFastQuality && geo != DT::virtualID) {
+                        auto d2 = [](const double* u, const double* v) {
+                            const double dx = u[0] - v[0], dy = u[1] - v[1], dz = u[2] - v[2];
+                            return dx * dx + dy * dy + dz * dz;
+                        };
+                        const double norm = 0.5 * (d2(pt, pb) + d2(pt, pc) + d2(pt, pd) +
+                            d2(pb, pc) + d2(pb, pd) + d2(pc, pd));
+                        if (!(vol > 1e-80 && vol < 1e80 && norm > 1e-80 && norm < 1e80 &&
+                              54.0 * vol * vol > 1.1e-24 * norm * norm * norm)) {
+                            allPassedFastQuality = false;
+                        }
+                    }
+                }
             }
             if (b == m.ghost) { std::swap(b, d); std::swap(b, c); }
             else if (c == m.ghost) { std::swap(c, d); std::swap(c, b); }
-            f.vertices = {{b, c, d}}; f.geo = m.Elems[tet].geo;
+            f.vertices = {{b, c, d}}; f.geo = geo;
             if (p.request.trackAccess && !p.request.deferP2T)
                 for (int v : f.vertices) if (v != m.ghost) appendWriteNode(p, v);
             p.faces.push_back(f);
@@ -702,7 +736,6 @@ BWStatus prepareBWFill(DT& m, BWPlan& p, bool checkInitialVisibility) {
     }
     // Volume-only requests check signed volume; default optimization keeps its shape guard.
     // Keep this independent of improve_step, which also updates quality caches.
-    const bool volumeOnly = p.request.acceptance == BWAcceptance::VolumeOnly;
     if (volumeOnly) {
         for (const BWFace& f : p.faces) {
             if (f.geo == DT::virtualID ||
@@ -713,8 +746,7 @@ BWStatus prepareBWFill(DT& m, BWPlan& p, bool checkInitialVisibility) {
                 return p.status = BWStatus::Rejected;
         }
     }
-    const bool optimizing = !volumeOnly && m.improve_step && p.request.info != 0;
-    if (!volumeOnly && (optimizing || p.request.info == 2)) {
+    if (!volumeOnly && (optimizing || p.request.info == 2) && !allPassedFastQuality) {
         double oldMinimum = DBL_MAX, newMinimum = DBL_MAX;
         if (optimizing) for (int t : p.cavity) {
             if (m.isvirtualtet(t) || m.ishulltet(t)) continue;
@@ -728,6 +760,8 @@ BWStatus prepareBWFill(DT& m, BWPlan& p, bool checkInitialVisibility) {
             const double q = m.quality_sus(p.request.point.data(), m.Nodes[f.vertices[0]].pt,
                 m.Nodes[f.vertices[1]].pt, m.Nodes[f.vertices[2]].pt);
             if (!std::isfinite(q) || !(q > 0)) return p.status = BWStatus::Rejected;
+            if (!optimizing && !acceptableInsertionQuality(oldMinimum, q, false))
+                return p.status = BWStatus::Rejected;
             newMinimum = std::min(newMinimum, q);
         }
         if (newMinimum != DBL_MAX && !acceptableInsertionQuality(oldMinimum, newMinimum, optimizing))
@@ -744,6 +778,14 @@ BWStatus prepareBWFill(DT& m, BWPlan& p, bool checkInitialVisibility) {
 BWStatus planBW(DT& m, const BWRequest& request, BWPlan& p) {
     p.request = request;
     if (findBWCavity(m, p) != BWStatus::Ready) return p.status;
+    if (!request.trackAccess && (request.info == 0 || request.info == 2)) {
+        bool visibilityFailed = false;
+        const BWStatus fastStatus = prepareBWFill(m, p, true, &visibilityFailed);
+        if (!visibilityFailed) return fastStatus;
+        p.cavity.clear();
+        p.faces.clear();
+        p.status = BWStatus::Ready;
+    }
     if (adjustBWCavity(m, p) != BWStatus::Ready) return p.status;
     return prepareBWFill(m, p);
 }

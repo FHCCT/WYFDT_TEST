@@ -8,7 +8,8 @@ void DT::colorBadQualityNodes(std::vector<std::vector<int>>& colors, double impr
     const int nElems = static_cast<int>(Elems.size());
     for (int t = 0; t < nElems; ++t) {
         if (isDelEle(t) || isvirtualtet(t) || (ghost != -1 && ishulltet(t))) continue;
-        if (!(improve_goal >= 1 || Elems[t].q < improve_goal)) continue;
+        if (improve_Metric == VOLUME_SKEWNESS_METRIC ? !exceedsSkewnessLimit(Elems[t].q)
+                    : !(improve_goal >= 1 || Elems[t].q < improve_goal)) continue;
         for (int n : Elems[t].form)
             if (n >= 0 && n < static_cast<int>(candidateIndex.size())) candidateIndex[n] = 0;
     }
@@ -18,7 +19,7 @@ void DT::colorBadQualityNodes(std::vector<std::vector<int>>& colors, double impr
         if (n == ghost || isDelNod(n) || isCornerpnt(n) || lockV.count(n) ||
             periodic_P.count(n) || (addBoxFlag && n > ghost && n < ghost + 9)) continue;
         // Boundary movement is allowed only in the geometric isotropic passes.
-        if (isbndpnt(n) && (!modifyBnd || (improve_Metric != SUS_METRIC && improve_Metric != 2 && improve_Metric != 6 && improve_Metric != 8))) continue;
+        if (isbndpnt(n) && (!modifyBnd || (improve_Metric != SUS_METRIC && improve_Metric != 2 && improve_Metric != 6 && improve_Metric != 8 && improve_Metric != VOLUME_SKEWNESS_METRIC))) continue;
         candidateIndex[n] = static_cast<int>(candidates.size());
         candidates.push_back(n);
     }

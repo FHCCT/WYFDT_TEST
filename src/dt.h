@@ -122,7 +122,7 @@ namespace dt {
         std::array<int, 128> parallelFlipCount{};
 
 		std::unordered_map<int, std::vector<int>> periodic_P;
-		enum { SUS_METRIC = 9, ANGLE_JACOBIAN_METRIC = 10 }; // Signed Knupp mean-ratio quality; SUS regularized smoothing.
+		enum { SUS_METRIC = 9, ANGLE_JACOBIAN_METRIC = 10, VOLUME_SKEWNESS_METRIC = 11 }; // Signed Knupp mean-ratio quality; SUS regularized smoothing.
 		
 		int ghost;
 		int nSurNodes;
@@ -260,6 +260,50 @@ namespace dt {
 		/****************** Mesh Improvement **************/
 		int improve_init(Args& args);
 		int TraditionalOptPass(Args& args);
+        int VolumeSkewnessOptPass(Args& args);
+        static constexpr double skewnessLimit() { return 0.9; }
+        static bool exceedsSkewnessLimit(double q) { return 1.0 - q > skewnessLimit(); }
+        static double volumeSkewQuality(double* a, double* b, double* c, double* d,
+            const bool* moving = nullptr, double* gradient = nullptr);
+        struct SkewQuality {
+            size_t total = 0;
+            size_t nBad = 0;
+            size_t n95 = 0;
+            size_t nExtreme = 0;
+            double worst = 0.0;
+            double sumSkew = 0.0;
+            double excessEnergy = 0.0;
+            bool valid = true;
+            double average() const { return total ? sumSkew / static_cast<double>(total) : 0.0; }
+            void addQualityValue(double q) {
+                if (!std::isfinite(q) || !(q > 0.0)) { valid = false; return; }
+                const double s = 1.0 - q;
+                ++total;
+                sumSkew += s;
+                if (s > worst) worst = s;
+                if (s > skewnessLimit()) {
+                    ++nBad;
+                    const double ex = s - skewnessLimit();
+                    excessEnergy += ex * ex;
+                }
+                if (s > 0.95) ++n95;
+                if (s > 0.99) ++nExtreme;
+            }
+        };
+        struct SkewRoundStats {
+            size_t insertAttempts = 0;
+            size_t insertSuccess = 0;
+            size_t localOptAccepted = 0;
+            size_t localOptRejected = 0;
+        };
+        SkewRoundStats skewStats;
+        static bool isBetterSkewQuality(const SkewQuality& before, const SkewQuality& after);
+        static bool isPreferredSkewCandidate(const SkewQuality& best, const SkewQuality& candidate);
+        SkewQuality measureSkewQuality(const std::vector<int>* subset = nullptr) const;
+        bool skewRelaxedLocal = false;
+        std::unordered_set<int> skewProtectedNodes;
+        int optimizeSkewLocalCluster(const std::vector<int>& seedTets,
+            bool allowInsertion, bool allowRemesh, int maxRings = 2);
 		int OrthogonalityOptPass(Args& args);
 		int QuicklyOptPass(Args& args);
         // One frozen sweep; degree is the incident triangle count on one plane.
@@ -323,6 +367,7 @@ namespace dt {
         // Extra interior repairs share a fixed budget across all optimization rounds.
         size_t topologyInteriorPointBudget = 0, topologyInteriorCellBudget = 0;
         int insertInteriorRepair(int tet);
+        int insertCircumcenter(int tet);
         // Failed trials also consume these run-wide budgets.
         size_t topologyInteriorSearchBudget = 0, topologyInteriorSmoothBudget = 0;
         size_t topologyInteriorRescued = 0;
@@ -585,6 +630,7 @@ namespace dt {
         // Only the serial BW compatibility entry uses this workspace. Parallel
         // algorithms own their BWPlans explicitly and never borrow this buffer.
         BWSerialWorkspace serialBW;
+        int commitInteriorInsertion();
 	};
 }
 #endif

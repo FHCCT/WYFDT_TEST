@@ -82,6 +82,11 @@ BWStatus planBWOnEdge(DT& mesh, const BWRequest& request, BWPlan& plan) {
     // Own the request even if the caller borrows it from this plan's workspace.
     const BWRequest original = request;
     BWStatus status = planBW(mesh, original, plan);
+    // Only level 99 interior repair accepts the first geometrically valid
+    // edge position. Keep the bounded offset search if the midpoint fails.
+    const bool geometryOnly = mesh.improve_step && mesh.improve_Metric == DT::VOLUME_SKEWNESS_METRIC &&
+        original.info == 1 && original.acceptance == BWAcceptance::VolumeOnly;
+    if (geometryOnly && status == BWStatus::Ready) return status;
     EdgeQuality bestQuality;
     if (status == BWStatus::Ready) {
         bestQuality = fillQuality(mesh, plan);
@@ -104,6 +109,10 @@ BWStatus planBWOnEdge(DT& mesh, const BWRequest& request, BWPlan& plan) {
             candidate.point[k] = (1 - fraction) * mesh.Nodes[a].pt[k] + fraction * mesh.Nodes[b].pt[k];
         candidate.space = (1 - fraction) * mesh.Nodes[a].space + fraction * mesh.Nodes[b].space;
         if (planBW(mesh, candidate, trial) != BWStatus::Ready) continue;
+        if (geometryOnly) {
+            std::swap(plan,trial);
+            return BWStatus::Ready;
+        }
         const EdgeQuality q = fillQuality(mesh, trial);
         if (status != BWStatus::Ready || betterPosition(mesh, plan, bestQuality, trial, q)) {
             std::swap(plan, trial);

@@ -134,7 +134,7 @@ struct BWSerialWorkspace {
 BWRequest makeBWRequest(DT& mesh, int node, const std::vector<int>& seeds, int info);
 BWStatus findBWCavity(DT& mesh, BWPlan& plan);
 BWStatus adjustBWCavity(DT& mesh, BWPlan& plan);
-BWStatus prepareBWFill(DT& mesh, BWPlan& plan, bool checkInitialVisibility = false);
+BWStatus prepareBWFill(DT& mesh, BWPlan& plan, bool checkInitialVisibility = false, bool* visibilityFailed = nullptr);
 // Internal adjacency builder, also exercised independently by regression tests.
 bool pairBWBoundary(BWPlan& plan);
 BWStatus planBW(DT& mesh, const BWRequest& request, BWPlan& plan);

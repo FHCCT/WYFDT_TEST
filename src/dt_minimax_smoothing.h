@@ -18,6 +18,12 @@ inline bool minimaxConstraints(const MinimaxCell& cell, const MinimaxVector& x,
     using V = MinimaxVector;
     auto p=cell.points;
     for(int k=0;k<4;++k) if(cell.moving[k]) p[k]+=x;
+    if(metric==DT::VOLUME_SKEWNESS_METRIC) {
+        count=1;
+        values[0]=DT::volumeSkewQuality(p[0].data(),p[1].data(),p[2].data(),p[3].data(),
+            cell.moving.data(),derivatives ? gradients[0].data() : nullptr);
+        return values[0]>0 && (!derivatives || gradients[0].allFinite());
+    }
     const double det=GEOM_FUNC::orient3d(p[0].data(),p[1].data(),p[3].data(),p[2].data());
     if(!(det>0) || !std::isfinite(det)) return false;
     const V a=p[1]-p[0], b=p[2]-p[0], c=p[3]-p[0];

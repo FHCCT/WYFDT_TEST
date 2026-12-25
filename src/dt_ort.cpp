@@ -23,8 +23,14 @@ struct TetFrame {
             length=std::max(length,(Vec(vertices[i])-origin).cwiseAbs().maxCoeff());
         if(!(length>0) || !std::isfinite(length))return false;
         std::frexp(length,&exponent);
-        for(int i=0;i<4;++i)for(int k=0;k<3;++k)
-            absolute[i][k]=std::scalbn(vertices[i][k],-exponent);
+        if(-exponent < std::numeric_limits<double>::max_exponent) {
+            const double factor=std::scalbn(1.0,-exponent);
+            for(int i=0;i<4;++i)for(int k=0;k<3;++k)
+                absolute[i][k]=vertices[i][k]*factor;
+        } else {
+            for(int i=0;i<4;++i)for(int k=0;k<3;++k)
+                absolute[i][k]=std::scalbn(vertices[i][k],-exponent);
+        }
         for(int i=0;i<4;++i)point[i]=absolute[i]-absolute[0];
         const double signedVolume=dt::GEOM_FUNC::orient3d(absolute[0].data(),absolute[1].data(),
             absolute[3].data(),absolute[2].data());
@@ -73,18 +79,47 @@ Vec accurateRadiusNumerator(const TetFrame& tet) {
 
 // Equilateral-volume skewness uses a regular tetrahedron with the same
 // circumradius. Return V/Vregular directly: 1-(1-q) loses tiny positive q.
-double volumeQuality(const TetFrame& tet) {
+double volumeQuality(const TetFrame& tet, Vec* center = nullptr) {
     const Vec& ab=tet.point[1];const Vec& ac=tet.point[2];const Vec& ad=tet.point[3];
+    const double ab2=ab.squaredNorm(), ac2=ac.squaredNorm(), ad2=ad.squaredNorm();
     const Vec numerator=tet.volume6<1e-6?accurateRadiusNumerator(tet):
-        (ad.squaredNorm()*ab.cross(ac)+ac.squaredNorm()*ad.cross(ab)+ab.squaredNorm()*ac.cross(ad)).eval();
-    double radius=numerator.norm()/(2*tet.volume6);
-    double longest=0;
-    for(int i=0;i<4;++i)for(int j=i+1;j<4;++j)
-        longest=std::max(longest,(tet.point[i]-tet.point[j]).norm());
-    radius=std::max(radius,.5*longest);
-    if(!(radius>0) || !std::isfinite(radius))return 0;
-    return unitQuality((3*std::sqrt(3.0)/16)*(tet.volume6/radius)/radius/radius);
+        (ad2*ab.cross(ac)+ac2*ad.cross(ab)+ab2*ac.cross(ad)).eval();
+    const double inv2v=0.5/tet.volume6;
+    if(center) *center=numerator*inv2v;
+    const double longest2=std::max({ab2,ac2,ad2,
+        (ab-ac).squaredNorm(),(ab-ad).squaredNorm(),(ac-ad).squaredNorm()});
+    const double radius2=std::max(numerator.squaredNorm()*(inv2v*inv2v),0.25*longest2);
+    if(!(radius2>0) || !std::isfinite(radius2))return 0;
+    const double radius=std::sqrt(radius2);
+    constexpr double kRegularFactor=0.32475952641916450533; // 3*sqrt(3)/16
+    return unitQuality(kRegularFactor*tet.volume6/(radius2*radius));
 }
+}
+
+// Higher is better in the optimizer. Reject inverted trial cells.
+double DT::volumeSkewQuality(double* a,double* b,double* c,double* d,
+    const bool* moving,double* gradient) {
+    double* points[4]={a,b,c,d}; TetFrame tet;
+    if(!tet.init(points) || tet.orientation<0) return 0;
+    if(!gradient || !moving) return volumeQuality(tet);
+    Vec center;
+    const double q=volumeQuality(tet,&center);
+    if(!(q>0) || !(center.squaredNorm()>0)) return 0;
+    const auto& p=tet.point;
+    // grad(log V) is the gradient of the corresponding barycentric coordinate.
+    // dR/dp_i = lambda_i(center) * (p_i-center) / R.
+    std::array<Vec,4> g;
+    g[1]=p[2].cross(p[3])/tet.volume6;
+    g[2]=p[3].cross(p[1])/tet.volume6;
+    g[3]=p[1].cross(p[2])/tet.volume6;
+    g[0]=-g[1]-g[2]-g[3];
+    Vec result=Vec::Zero();
+    for(int i=0;i<4;++i) if(moving[i]) {
+        const double lambda=(i==0 ? 1.0 : 0.0)+g[i].dot(center);
+        result+=g[i]-3*lambda*(p[i]-center)/center.squaredNorm();
+    }
+    for(int k=0;k<3;++k) gradient[k]=std::scalbn(q*result[k],-tet.exponent);
+    return q;
 }
 
 double DT::calskewness(double* a,double* b,double* c,double* d) {

@@ -26,7 +26,7 @@ int main(int argc, char* argv[]) {
 	app.add_option("--constrain", args.constrain, "Keep boundary constrain. (int, optional, int:1)");
 	app.add_option("--size", args.size, "Mesh size,The smaller the value, the larger the number. (double, optional, default:1)");
 	app.add_option("--minEdge", args.minEdge, "Min Edge Length.(-1 is off) (double, optional, default:-1)");
-	app.add_option("--maxEdge", args.maxEdge, "Max Edge Length.(-1 is off) (double, optional, default:-1)");
+	app.add_option("--maxEdge", args.maxEdge, "Target size cap. Default 0: 1.5 times the longest input edge. Negative disables the cap.");
 	app.add_option("--growsize", args.growsize, "Local size growth factor. 1 interpolates boundary sizes (default, also -1). Above 1 limits growth per interpolation, e.g. 1.1 allows up to 10% growth.");
 	app.add_option("--infolevel", args.infolevel, "Log detail: 0=errors only, 1=main stages/timing/quality, 2=all stage details (default:1)");
 	app.add_option("--watertightcheck", args.watertightcheck, "Check Mesh Hole. (int, optional, int:0)");

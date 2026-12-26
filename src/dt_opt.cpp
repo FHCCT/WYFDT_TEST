@@ -301,8 +301,8 @@ int DT::VolumeSkewnessOptPass(Args& args) {
     auto logRound = [&](int round, const SkewQuality& q, const SkewRoundStats& stats, double elapsedSec) {
         if (infolevel <= 0) return;
         meshLogger->info(
-            "Volume Skewness round {}: count(>{})={}/{} (>0.95={}, >0.99={}) worst={:.15g} avg={:.9f} "
-            "energy={:.6e} insert={}/{} localOpt=+{}/-{} time={:.3f}s",
+            "Volume Skewness round {}: count(>{})={}/{} (>0.95={}, >0.99={}) worst={:.3g} avg={:.3f} "
+            "energy={:.3e} insert={}/{} localOpt=+{}/-{} time={:.3f}s",
             round, improve_goal, q.nBad, q.total, q.n95, q.nExtreme, q.worst, q.average(),
             q.excessEnergy, stats.insertSuccess, stats.insertAttempts,
             stats.localOptAccepted, stats.localOptRejected, elapsedSec);

@@ -724,10 +724,6 @@ bool commitPrivateSkewPatch(DT& host, const SkewPatchData& patch, const DT& tria
         }
     }
 
-    if (newLocalNodes.size() > host.topologyInteriorPointBudget) return false;
-    const size_t growth = liveTets.size() > patch.cells.size() ? liveTets.size() - patch.cells.size() : 0;
-    if (growth > host.topologyInteriorCellBudget) return false;
-
     auto keyCoord = [&](int key) -> const double* {
         if (key < 0) return trial.Nodes[newLocalNodes[-key - 1]].pt;
         const auto it = patch.localMap.find(key);
@@ -908,8 +904,6 @@ bool commitPrivateSkewPatch(DT& host, const SkewPatchData& patch, const DT& tria
     }
     if (host.QuantityControl)
         regionCount->second += static_cast<int>(count) - static_cast<int>(patch.cells.size());
-    host.topologyInteriorPointBudget -= newLocalNodes.size();
-    host.topologyInteriorCellBudget -= growth;
 
     if (host.susIdleStates.size() < host.Nodes.size())
         host.susIdleStates.resize(host.Nodes.size());
@@ -954,7 +948,12 @@ std::vector<InsertCandidatePoint> buildSkewInsertionCandidates(DT& trial, const 
             }
             if (d2 < dedupTol2) return;
         }
-        result.push_back(InsertCandidatePoint{pt, space, edge, seedTet});
+        InsertCandidatePoint candidate;
+        candidate.pt = pt;
+        candidate.space = space;
+        candidate.midpointEdge = edge;
+        candidate.seedTet = seedTet;
+        result.push_back(candidate);
     };
 
     const size_t seedLimit = std::min<size_t>(badTets.size(), 2);
@@ -1399,7 +1398,8 @@ int DT::optimizeSkewLocalCluster(const std::vector<int>& seedTets,
         // Strategy C (Phase 2 & 3): Multi-candidate vertex insertion + immediate local combined opt.
         // Pre-screen all candidates read-only on baseTrial, group by exact cavity topology,
         // keep the best starting position per distinct cavity, and reuse a single trial DT snapshot.
-        if (allowInsertion && topologyInteriorPointBudget > 0 && topologyInteriorCellBudget > 0) {
+        // Level 99 evaluates each patch independently of earlier point and cell growth.
+        if (allowInsertion) {
             std::unique_ptr<DT> baseTrial(new DT());
             if (buildTrialDT(*this, patch, *baseTrial)) {
                 std::vector<int> badTets;
@@ -1511,7 +1511,11 @@ int DT::optimizeSkewLocalCluster(const std::vector<int>& seedTets,
                     const double mq = scoreInitialFill(plan);
                     auto it = bestByCavity.find(ch);
                     if (it == bestByCavity.end() || mq > it->second.initMinQ) {
-                        bestByCavity[ch] = CavityCandidate{candIdx, mq, plan.request, usedMulti};
+                        CavityCandidate& best = bestByCavity[ch];
+                        best.candIdx = candIdx;
+                        best.initMinQ = mq;
+                        best.req = plan.request;
+                        best.useMultiSeed = usedMulti;
                     }
                 }
 

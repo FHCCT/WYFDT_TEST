@@ -123,7 +123,7 @@ int DT::dt_init(Mesh &mesh, Args &args)
 	meshLogger->set_level(infolevel == 0 ? spdlog::level::err : infolevel == 1 ? spdlog::level::info
 																			   : spdlog::level::debug);
 	if (infolevel > 0)
-		meshLogger->info("Version 2026.12.16");
+		meshLogger->info("Version 2026.12.26");
 	MeshStageLog initLog(*this, "Initialize");
 	if (infolevel > 0)
 		meshLogger->info("Input mesh: points={} segments={} triangles={} tets={}",
@@ -141,8 +141,6 @@ int DT::dt_init(Mesh &mesh, Args &args)
 	meshSize = args.size;
 	minEdge = args.minEdge <= 0 ? -1 : args.minEdge;
 	maxEdge = args.maxEdge <= 0 ? -1 : args.maxEdge;
-	if (minEdge != -1 && maxEdge != -1 && maxEdge < minEdge)
-		maxEdge = -1;
 	growsize = std::isfinite(args.growsize) && args.growsize > 1 ? args.growsize : 1;
 	improve_Metric = 3;
 	maxfliptime = 10000;
@@ -162,6 +160,30 @@ int DT::dt_init(Mesh &mesh, Args &args)
 		return 0;
 	}
 
+	if (args.refine && args.maxEdge == 0)
+	{
+		// Use the original connectivity before boundary recovery or refinement.
+		// The last entry of each input cell is a region ID, not a vertex.
+		double longest2 = 0;
+		auto scanEdges = [&](const int *vertices, int count) {
+			for (int i = 0; i < count; ++i)
+				for (int j = 0; j < i; ++j)
+				{
+					const int a = vertices[i], b = vertices[j];
+					if (a < 0 || b < 0 || size_t(a) >= mesh.V.size() || size_t(b) >= mesh.V.size())
+						continue;
+					longest2 = std::max(longest2, distance2(mesh.V[a].data(), mesh.V[b].data()));
+				}
+		};
+		for (const auto &s : mesh.S) scanEdges(s.data(), 2);
+		for (const auto &f : mesh.F) scanEdges(f.data(), 3);
+		for (const auto &t : mesh.T) scanEdges(t.data(), 4);
+		if (longest2 > 0 && std::isfinite(longest2))
+			maxEdge = 1.5 * std::sqrt(longest2);
+	}
+	if (minEdge != -1 && maxEdge != -1 && maxEdge < minEdge)
+		maxEdge = -1;
+
 	if (!build_fine_mesh_projection_tree(args.fine_mesh_file) &&
 		!args.fine_mesh_file.empty())
 	{
@@ -176,7 +198,7 @@ int DT::dt_init(Mesh &mesh, Args &args)
 		meshLogger->info("constrain: {}", args.constrain);
 		if (args.refine == 1)
 			meshLogger->info("refine: {} size={} minEdge={} maxEdge={} growsize={}",
-							 args.refine, args.size, args.minEdge, args.maxEdge, growsize);
+							 args.refine, args.size, minEdge, maxEdge, growsize);
 		else
 			meshLogger->info("refine: {}", args.refine);
 		meshLogger->info("nthread: {} (requested={}, initial={})", num_threads,

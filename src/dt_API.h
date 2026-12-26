@@ -42,7 +42,7 @@ namespace dt {
 		int outlogfile = 0;	
 		double size = 1;			//网格过渡尺寸，默认1，越小越密
 		double minEdge = -1;		//最小网格边长，默认不启动（-1），可以主动设置
-		double maxEdge = -1;		//最大网格边长，默认不启动（-1），可以主动设置
+		double maxEdge = 0; // 0: 1.5 times the longest input edge; negative: off; positive: target size cap.
 		double growsize = 1;     // 1 interpolates boundary sizes. >1 caps growth per interpolation. Legacy -1 means 1.
 		double optanglestrict = 1; // Minimum dihedral repair threshold in degrees; 0 disables only the angle trigger (SJ < 1e-5 still triggers).
 		double optTh = 0.2; // Worst-quality fraction per optimization round, in [0,1].

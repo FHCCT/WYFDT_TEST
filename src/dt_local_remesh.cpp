@@ -75,8 +75,8 @@ bool replacePatch(DT& host, const std::vector<int>& cells, Mesh& mesh,
                 const double y = GEOM_FUNC::orient3d(host.Nodes[triangle[0]].pt,
                     host.Nodes[triangle[1]].pt,host.Nodes[triangle[2]].pt,host.Nodes[other.form[entry.face]].pt);
                 if (!((x < 0 && y > 0) || (x > 0 && y < 0))) return false;
-                element.neig[f] = (int64_t(entry.cell) << 2) | entry.face;
-                replacement[entry.cell].neig[entry.face] = (int64_t(local) << 2) | f;
+                element.neig[f] = (static_cast<int32_t>(entry.cell) << 2) | entry.face;
+                replacement[entry.cell].neig[entry.face] = (static_cast<int32_t>(local) << 2) | f;
             }
         }
         replacement.push_back(element);
@@ -139,11 +139,11 @@ bool replacePatch(DT& host, const std::vector<int>& cells, Mesh& mesh,
     for (size_t i = 0; i < extra; ++i) host.addElem(false);
     for (auto& element : replacement) for (int f = 0; f < 4; ++f)
         if (element.neig[f] >= 0)
-            element.neig[f] = (int64_t(slots[element.neig[f] >> 2]) << 2) | (element.neig[f] & 3);
+            element.neig[f] = (static_cast<int32_t>(slots[element.neig[f] >> 2]) << 2) | (element.neig[f] & 3);
     for (const auto& item : faces) if (item.second.count == 1) {
         const auto& b = boundary.at(item.first);
         auto& element = replacement[item.second.cell];
-        element.neig[item.second.face] = (int64_t(b.outside) << 2) | b.outsideFace;
+        element.neig[item.second.face] = (static_cast<int32_t>(b.outside) << 2) | b.outsideFace;
     }
     for (size_t i = 0; i < count; ++i) {
         host.Elems[slots[i]] = replacement[i];
@@ -152,11 +152,11 @@ bool replacePatch(DT& host, const std::vector<int>& cells, Mesh& mesh,
     for (const auto& item : faces) if (item.second.count == 1) {
         const auto& b = boundary.at(item.first);
         host.Elems[b.outside].neig[b.outsideFace] =
-            (int64_t(slots[item.second.cell]) << 2) | item.second.face;
+            (static_cast<int32_t>(slots[item.second.cell]) << 2) | item.second.face;
     }
     for (size_t i = count; i < cells.size(); ++i) {
         auto& e = host.Elems[cells[i]];
-        std::fill(e.form,e.form+4,-1); std::fill(e.neig,e.neig+4,int64_t(-1));
+        std::fill(e.form,e.form+4,-1); std::fill(e.neig,e.neig+4,int32_t(-1));
         e.info = -1; e.geo = -1; e.q = -1;
     }
     host.Evacancy.swap(freeCells);
@@ -786,8 +786,8 @@ bool commitPrivateSkewPatch(DT& host, const SkewPatchData& patch, const DT& tria
                     const_cast<double*>(keyCoord(fk[2])),
                     const_cast<double*>(keyCoord(other.form[entry.face])));
                 if (!((x < 0 && y > 0) || (x > 0 && y < 0))) return false;
-                e.neig[f] = (int64_t(entry.cell) << 2) | entry.face;
-                replacement[entry.cell].neig[entry.face] = (int64_t(localIdx) << 2) | f;
+                e.neig[f] = (static_cast<int32_t>(entry.cell) << 2) | entry.face;
+                replacement[entry.cell].neig[entry.face] = (static_cast<int32_t>(localIdx) << 2) | f;
             }
         }
         replacement.push_back(e);
@@ -866,13 +866,13 @@ bool commitPrivateSkewPatch(DT& host, const SkewPatchData& patch, const DT& tria
         }
         for (int f = 0; f < 4; ++f) {
             if (e.neig[f] >= 0)
-                e.neig[f] = (int64_t(slots[e.neig[f] >> 2]) << 2) | (e.neig[f] & 3);
+                e.neig[f] = (static_cast<int32_t>(slots[e.neig[f] >> 2]) << 2) | (e.neig[f] & 3);
         }
     }
     for (const auto& item : faces) {
         if (item.second.count != 1) continue;
         const auto& b = patch.boundary.at(item.first);
-        replacement[item.second.cell].neig[item.second.face] = (int64_t(b.outside) << 2) | b.outsideFace;
+        replacement[item.second.cell].neig[item.second.face] = (static_cast<int32_t>(b.outside) << 2) | b.outsideFace;
     }
 
     for (size_t i = 0; i < count; ++i) {
@@ -883,12 +883,12 @@ bool commitPrivateSkewPatch(DT& host, const SkewPatchData& patch, const DT& tria
         if (item.second.count != 1) continue;
         const auto& b = patch.boundary.at(item.first);
         host.Elems[b.outside].neig[b.outsideFace] =
-            (int64_t(slots[item.second.cell]) << 2) | item.second.face;
+            (static_cast<int32_t>(slots[item.second.cell]) << 2) | item.second.face;
     }
     for (size_t i = count; i < patch.cells.size(); ++i) {
         auto& e = host.Elems[patch.cells[i]];
         std::fill(e.form, e.form + 4, -1);
-        std::fill(e.neig, e.neig + 4, int64_t(-1));
+        std::fill(e.neig, e.neig + 4, int32_t(-1));
         e.info = -1;
         e.geo = -1;
         e.q = -1;
@@ -921,11 +921,72 @@ struct InsertCandidatePoint {
     double space = 0.0;
     std::array<int, 2> midpointEdge{{-1, -1}};
     int seedTet = -1;
+    int locTet = -1;
 };
+
+struct PatchTetBox {
+    int tet = -1;
+    double minP[3]{};
+    double maxP[3]{};
+};
+
+bool pointInPhysicalTet(DT& trial, int t, const double pt[3]) {
+    if (t < 0 || t >= static_cast<int>(trial.Elems.size()) ||
+        trial.isDelEle(t) || trial.isvirtualtet(t) || trial.ishulltet(t) ||
+        trial.Elems[t].geo != 1) return false;
+    const int* v = trial.Elems[t].form;
+    for (int f = 0; f < 4; ++f) {
+        int ia, ib, ic, id;
+        DNC(f, ia, ib, ic, id);
+        if (GEOM_FUNC::orient3d(
+                const_cast<double*>(trial.Nodes[v[ib]].pt),
+                const_cast<double*>(trial.Nodes[v[ic]].pt),
+                const_cast<double*>(trial.Nodes[v[id]].pt),
+                const_cast<double*>(pt)) < 0.0)
+            return false;
+    }
+    return true;
+}
+
+int locatePatchTet(DT& trial, const std::vector<PatchTetBox>& boxes,
+    const std::array<double, 3>& pt, int hintTet) {
+    if (pointInPhysicalTet(trial, hintTet, pt.data())) return hintTet;
+    for (const auto& b : boxes) {
+        if (b.tet == hintTet) continue;
+        if (pt[0] < b.minP[0] || pt[0] > b.maxP[0] ||
+            pt[1] < b.minP[1] || pt[1] > b.maxP[1] ||
+            pt[2] < b.minP[2] || pt[2] > b.maxP[2]) continue;
+        if (pointInPhysicalTet(trial, b.tet, pt.data())) return b.tet;
+    }
+    return -1;
+}
 
 std::vector<InsertCandidatePoint> buildSkewInsertionCandidates(DT& trial, const std::vector<int>& badTets) {
     std::vector<InsertCandidatePoint> result;
     if (badTets.empty()) return result;
+
+    // Precompute patch tet AABBs to discard out-of-domain candidates before planBW.
+    std::vector<PatchTetBox> boxes;
+    boxes.reserve(trial.Elems.size());
+    for (int t = 0; t < static_cast<int>(trial.Elems.size()); ++t) {
+        if (trial.isDelEle(t) || trial.isvirtualtet(t) || trial.ishulltet(t) ||
+            trial.Elems[t].geo != 1) continue;
+        const int* v = trial.Elems[t].form;
+        PatchTetBox b;
+        b.tet = t;
+        for (int a = 0; a < 3; ++a) {
+            double lo = trial.Nodes[v[0]].pt[a], hi = lo;
+            for (int k = 1; k < 4; ++k) {
+                const double c = trial.Nodes[v[k]].pt[a];
+                if (c < lo) lo = c;
+                if (c > hi) hi = c;
+            }
+            const double pad = std::max(1e-12, 1e-9 * (hi - lo));
+            b.minP[a] = lo - pad;
+            b.maxP[a] = hi + pad;
+        }
+        boxes.push_back(b);
+    }
 
     // Estimate scale from the worst bad tet.
     const int primary = badTets[0];
@@ -940,6 +1001,11 @@ std::vector<InsertCandidatePoint> buildSkewInsertionCandidates(DT& trial, const 
     auto pushUnique = [&](const std::array<double, 3>& pt, double space,
         std::array<int, 2> edge, int seedTet) {
         for (double c : pt) if (!std::isfinite(c)) return;
+        int loc = seedTet;
+        if (edge[0] < 0) {
+            loc = locatePatchTet(trial, boxes, pt, seedTet);
+            if (loc < 0) return;
+        }
         for (const auto& existing : result) {
             double d2 = 0.0;
             for (int k = 0; k < 3; ++k) {
@@ -953,6 +1019,7 @@ std::vector<InsertCandidatePoint> buildSkewInsertionCandidates(DT& trial, const 
         candidate.space = space;
         candidate.midpointEdge = edge;
         candidate.seedTet = seedTet;
+        candidate.locTet = loc;
         result.push_back(candidate);
     };
 
@@ -1035,7 +1102,7 @@ std::vector<InsertCandidatePoint> buildSkewInsertionCandidates(DT& trial, const 
                 pushUnique(blend, 0.5 * (spCen + rsp), {{-1, -1}}, s);
                 // Inward-nudged edge midpoints (essential for near-flat V=4 boundary slivers).
                 if (hasLongestMid) {
-                    for (double alpha : {0.03, 0.10, 0.25}) {
+                    for (double alpha : {0.10, 0.35}) {
                         std::array<double, 3> nudged;
                         for (int axis = 0; axis < 3; ++axis)
                             nudged[axis] = longestMid[axis] + alpha * (rcen[axis] - longestMid[axis]);
@@ -1072,7 +1139,7 @@ std::vector<InsertCandidatePoint> buildSkewInsertionCandidates(DT& trial, const 
                 const double triR = (fcc - pb).norm();
                 const double baseLen = std::sqrt(maxLen2);
                 const Eigen::Vector3d base = 0.5 * fcen + 0.5 * fcc;
-                for (double hScale : {0.55, 0.95, 1.35}) {
+                for (double hScale : {0.40, 0.85}) {
                     const double hTarget = std::min(hScale * triR, 1.4 * baseLen);
                     const Eigen::Vector3d pOpt = base + hTarget * n;
                     pushUnique({{pOpt[0], pOpt[1], pOpt[2]}}, spCen, {{-1, -1}}, s);
@@ -1089,7 +1156,7 @@ std::vector<InsertCandidatePoint> buildSkewInsertionCandidates(DT& trial, const 
             }
         }
     }
-    if (result.size() > 22) result.resize(22);
+    if (result.size() > 16) result.resize(16);
     return result;
 }
 
@@ -1158,7 +1225,11 @@ int DT::optimizeSkewLocalCluster(const std::vector<int>& seedTets,
         seedSet = std::set<int>(liveSeeds.begin(), liveSeeds.end());
     }
     bool hasBadSeed = false;
-    for (int t : liveSeeds) if (exceedsSkewnessLimit(Elems[t].q)) { hasBadSeed = true; break; }
+    int worstSeed = liveSeeds[0];
+    for (int t : liveSeeds) {
+        if (Elems[t].q < Elems[worstSeed].q) worstSeed = t;
+        if (exceedsSkewnessLimit(Elems[t].q)) hasBadSeed = true;
+    }
     if (!hasBadSeed) return 0;
 
     constexpr size_t maxPatchCells = 220;
@@ -1294,11 +1365,20 @@ int DT::optimizeSkewLocalCluster(const std::vector<int>& seedTets,
     }
 
     // Pure face-ring expansion directly from liveSeeds (can stay manifold at
-    // ring 3/4 even when an edge-shell union pinched at ring 2).
-    if (patches.size() < 2 || maxRings >= 3) {
+    // ring 2/3 even when an edge-shell union pinched while still small).
+    if (patches.size() < 2 || patches.back().cells.size() < 24 || maxRings >= 3) {
         std::vector<int> cells = liveSeeds;
         std::set<int> included(liveSeeds.begin(), liveSeeds.end());
         for (int ring = 1; ring <= std::max(3, maxRings); ++ring) {
+            if (!expandRing(cells, included, maxPatchCells)) break;
+            recordPatch(cells, included);
+        }
+    }
+    // Fall back to the worst single seed if a multi-tet block pinched.
+    if (patches.empty() && liveSeeds.size() > 1) {
+        std::vector<int> cells(1, worstSeed);
+        std::set<int> included{worstSeed};
+        for (int ring = 1; ring <= std::max(2, maxRings); ++ring) {
             if (!expandRing(cells, included, maxPatchCells)) break;
             recordPatch(cells, included);
         }
@@ -1316,7 +1396,12 @@ int DT::optimizeSkewLocalCluster(const std::vector<int>& seedTets,
         return a.cells.size() < b.cells.size();
     });
     const bool isTier2 = maxRings >= 3;
-    if (isTier2) {
+    if (liveSeeds.size() >= 6 && patches.size() > 1) {
+        // Multi-tet bad blocks already carry their full neighborhood; test only the largest patch.
+        SkewPatchData chosen = std::move(patches.back());
+        patches.clear();
+        patches.push_back(std::move(chosen));
+    } else if (isTier2) {
         if (patches.size() > 2) {
             std::vector<SkewPatchData> selected;
             selected.reserve(2);
@@ -1375,23 +1460,26 @@ int DT::optimizeSkewLocalCluster(const std::vector<int>& seedTets,
             }
         };
 
+        // Build the local trial DT once per patch and reuse via snapshot across Strategy A & C.
+        std::unique_ptr<DT> workTrial(new DT());
+        const bool builtBase = buildTrialDT(*this, patch, *workTrial);
+        SkewLocalSnapshot baseSnap;
+        if (builtBase) baseSnap.capture(*workTrial, patch.before);
+
         // Strategy A: Existing-vertex local combined optimization (flips + multi-vertex smoothing + collapses).
-        {
-            std::unique_ptr<DT> t0(new DT());
-            if (buildTrialDT(*this, patch, *t0)) {
-                runLocalCombinedOpt(*t0, -1, 3, patch.before, tryCollapse);
-                considerTrial(t0, 0);
-                // If existing vertices already eliminated all bad cells in the patch, commit immediately!
-                if (foundImprovement && bestQuality.nBad == 0) {
-                    size_t committedNodes = 0;
-                    DT::SkewQuality verified;
-                    if (commitPrivateSkewPatch(*this, patch, *bestTrial, committedNodes, verified)) {
-                        ++skewStats.localOptAccepted;
-                        return 1;
-                    }
-                    foundImprovement = false;
-                    bestTrial.reset();
+        if (builtBase) {
+            runLocalCombinedOpt(*workTrial, -1, 3, patch.before, tryCollapse);
+            considerTrial(workTrial, 0);
+            // If existing vertices already eliminated all bad cells in the patch, commit immediately!
+            if (foundImprovement && bestQuality.nBad == 0) {
+                size_t committedNodes = 0;
+                DT::SkewQuality verified;
+                if (commitPrivateSkewPatch(*this, patch, *bestTrial, committedNodes, verified)) {
+                    ++skewStats.localOptAccepted;
+                    return 1;
                 }
+                foundImprovement = false;
+                bestTrial.reset();
             }
         }
 
@@ -1399,9 +1487,15 @@ int DT::optimizeSkewLocalCluster(const std::vector<int>& seedTets,
         // Pre-screen all candidates read-only on baseTrial, group by exact cavity topology,
         // keep the best starting position per distinct cavity, and reuse a single trial DT snapshot.
         // Level 99 evaluates each patch independently of earlier point and cell growth.
-        if (allowInsertion) {
-            std::unique_ptr<DT> baseTrial(new DT());
-            if (buildTrialDT(*this, patch, *baseTrial)) {
+        if (allowInsertion && builtBase) {
+            if (!workTrial) {
+                workTrial.reset(new DT());
+                if (!buildTrialDT(*this, patch, *workTrial)) workTrial.reset();
+            } else {
+                baseSnap.restore(*workTrial);
+            }
+            if (workTrial) {
+                DT* baseTrial = workTrial.get();
                 std::vector<int> badTets;
                 for (int t = 0; t < static_cast<int>(baseTrial->Elems.size()); ++t) {
                     if (baseTrial->isDelEle(t) || baseTrial->isvirtualtet(t) || baseTrial->ishulltet(t)) continue;
@@ -1467,7 +1561,7 @@ int DT::optimizeSkewLocalCluster(const std::vector<int>& seedTets,
                     req.trackAccess = false;
                     req.collectLockNodes = false;
                     req.acceptance = BWAcceptance::VolumeOnly;
-                    req.seeds.push_back(cand.seedTet);
+                    req.seeds.push_back(cand.locTet >= 0 ? cand.locTet : cand.seedTet);
                     req.initShell = baseTrial->initBWshell;
                     req.point = cand.pt;
                     req.space = cand.space;
@@ -1485,10 +1579,13 @@ int DT::optimizeSkewLocalCluster(const std::vector<int>& seedTets,
                         mreq.fixedEdgePoint = true;
                         mreq.seeds.clear();
                         mreq.seeds.push_back(cand.seedTet);
+                        if (cand.locTet >= 0 && cand.locTet != cand.seedTet)
+                            mreq.seeds.push_back(cand.locTet);
                         for (int f = 0; f < 4; ++f) {
                             const int nb = baseTrial->getNeig(cand.seedTet, f);
-                            if (nb >= 0 && !baseTrial->isDelEle(nb) && !baseTrial->isvirtualtet(nb) &&
-                                !baseTrial->ishulltet(nb) && baseTrial->Elems[nb].geo == 1) {
+                            if (nb >= 0 && nb != cand.locTet && !baseTrial->isDelEle(nb) &&
+                                !baseTrial->isvirtualtet(nb) && !baseTrial->ishulltet(nb) &&
+                                baseTrial->Elems[nb].geo == 1) {
                                 mreq.seeds.push_back(nb);
                             }
                         }
@@ -1525,40 +1622,45 @@ int DT::optimizeSkewLocalCluster(const std::vector<int>& seedTets,
                 std::sort(uniqueCands.begin(), uniqueCands.end(), [](const CavityCandidate& a, const CavityCandidate& b) {
                     return a.initMinQ == b.initMinQ ? a.candIdx < b.candIdx : a.initMinQ > b.initMinQ;
                 });
-                const size_t maxUniqueCavities = isTier2 ? 4 : 6;
+                const bool densePatch = patch.before.nBad >= 10;
+                const size_t maxUniqueCavities = densePatch ? 2 : 3;
                 if (uniqueCands.size() > maxUniqueCavities) uniqueCands.resize(maxUniqueCavities);
 
                 if (!uniqueCands.empty()) {
-                    SkewLocalSnapshot baseSnap;
-                    baseSnap.capture(*baseTrial, patch.before);
-                    std::unique_ptr<DT> candTrial;
+                    const int optIters = densePatch ? 2 : 3;
+                    bool dirty = false;
 
                     for (const auto& uc : uniqueCands) {
-                        if (!candTrial) {
-                            candTrial.reset(new DT());
-                            if (!buildTrialDT(*this, patch, *candTrial)) { candTrial.reset(); continue; }
-                        } else {
-                            baseSnap.restore(*candTrial);
+                        if (!workTrial) {
+                            workTrial.reset(new DT());
+                            if (!buildTrialDT(*this, patch, *workTrial)) { workTrial.reset(); continue; }
+                            dirty = false;
+                        } else if (dirty) {
+                            baseSnap.restore(*workTrial);
+                            dirty = false;
                         }
-                        BWPlan& plan = candTrial->serialBW.plan;
-                        if (planBW(*candTrial, uc.req, plan) != BWStatus::Ready) continue;
-                        const int newNode = candTrial->commitInteriorInsertion();
+                        BWPlan& plan = workTrial->serialBW.plan;
+                        if (planBW(*workTrial, uc.req, plan) != BWStatus::Ready) continue;
+                        const int newNode = workTrial->commitInteriorInsertion();
                         if (newNode < 0) continue;
+                        dirty = true;
 
-                        runLocalCombinedOpt(*candTrial, newNode, 3, patch.before, tryCollapse);
+                        runLocalCombinedOpt(*workTrial, newNode, optIters, patch.before, tryCollapse);
                         curTag = 10 + uc.candIdx;
-                        considerTrial(candTrial, 1);
+                        considerTrial(workTrial, 1);
 
                         // Early exit if we achieved zero bad cells in the patch with good worst skewness.
                         if (foundImprovement && bestQuality.nBad == 0 && bestQuality.worst < 0.89) break;
+                        if (densePatch && foundImprovement && bestQuality.nBad + 1 < patch.before.nBad) break;
                     }
                 }
             }
         }
 
-        // Strategy B (fallback only): run Delaunay/SPR reconnection only when neither
-        // existing-vertex combined opt (A) nor cavity insertion (C) improved this patch.
-        if (!foundImprovement && allowRemesh && topologyRemeshTrialBudget > 0) {
+        // Strategy B (fallback only): run Delaunay/SPR reconnection on compact patches when
+        // neither existing-vertex combined opt (A) nor cavity insertion (C) improved this patch.
+        if (!foundImprovement && allowRemesh && topologyRemeshTrialBudget > 0 &&
+            patch.before.nBad < 10 && patch.cells.size() <= 100) {
             --topologyRemeshTrialBudget;
             auto runDelaunayReconnection = [&](bool stripMovableInterior) {
                 try {

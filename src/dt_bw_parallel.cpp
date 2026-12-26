@@ -15,7 +15,7 @@ double refineBWSizeLowerBound(DT& mesh, int tet) {
                 !(std::abs(n.pt[0]) <= 1e100 && std::abs(n.pt[1]) <= 1e100 && std::abs(n.pt[2]) <= 1e100)) {
                 lower = 0; break;
             }
-            lower = std::min(lower, n.space);
+            lower = std::min<double>(lower, n.space);
         }
         // Every interpolation term is >= its source size. Allow more than the
         // four-term summation's rounding error before applying the same clamps.
@@ -369,73 +369,452 @@ bool currentCandidate(DT& mesh, const RefineLane& lane) {
     return true;
 }
 
-// Reuse the same serial insertion operation for the serial entry point and
-// the parallel path's scaffold and tail, retaining scratch storage per call.
+// Direct in-place serial unconstrained Bowyer-Watson inserter (zero BWPlan/BWFace overhead).
 struct SerialDelaunayInserter {
+    static constexpr int kDncVerts[4][3] = {{1, 2, 3}, {3, 2, 0}, {0, 1, 3}, {2, 1, 0}};
+    static constexpr int32_t kCavIdxMask = 0x7FFFFFF; // bits 0..26 (up to 134M tets/cavity)
+    static constexpr int32_t kCavBit = 1 << 29;
+    static constexpr int32_t kTestedBit = 1 << 30;
+
+    struct FastFace {
+        int v[3];
+        int outside;
+        int outsideFace;
+        int adj[3];
+        int adjFace[3];
+    };
+
     DT& mesh;
-    BWPlan plan;
+    std::vector<int> touchedTets;
+    std::vector<int> cavity;
+    std::vector<uint8_t> cavBndMask;
+    std::vector<FastFace> faces;
     std::vector<int> slots;
+    std::vector<int> freeElems;
+    std::vector<int> shell;
+    std::vector<uint8_t> adjQueued;
+    std::vector<int> adjQueue;
+    std::vector<uint8_t> localVertId;
+    std::vector<uint32_t> localVertStamp;
+    uint32_t localVertEpoch = 1;
+    std::array<uint32_t, 1024> denseEdges{};
+    uint32_t denseEdgeEpoch = 1;
+    std::vector<std::array<uint8_t, 3>> denseVerts;
+    BWEdgeTable fallbackEdges;
+    int lastTet = -1;
 
     explicit SerialDelaunayInserter(DT& mesh) : mesh(mesh) {
-        plan.request.trackAccess = false;
-        plan.request.collectLockNodes = false;
-        plan.request.seeds.resize(1);
-        plan.tetInfo.borrowInitialFlags(mesh);
+        const size_t ns = mesh.Nodes.size() + 64;
+        localVertId.assign(ns, 0);
+        localVertStamp.assign(ns, 0);
+        touchedTets.reserve(256);
+        cavity.reserve(128);
+        cavBndMask.reserve(128);
+        faces.reserve(128);
+        slots.reserve(128);
+        while (!mesh.Evacancy.empty()) {
+            freeElems.push_back(mesh.Evacancy.front());
+            mesh.Evacancy.pop();
+        }
     }
 
-    ~SerialDelaunayInserter() { plan.tetInfo.clear(); }
+    ~SerialDelaunayInserter() {
+        for (int t : freeElems) mesh.Evacancy.push(t);
+    }
+
+    void clearTouched() {
+        for (int t : touchedTets) mesh.Elems[t].info = 0;
+        touchedTets.clear();
+    }
+
+    template<bool firstSep>
+    int walkPoint(int& tet, const double* pt, int& dupNode) {
+        constexpr int maxSteps = firstSep ? 64 : 10000;
+        if (tet < 0 || tet >= static_cast<int>(mesh.Elems.size()) || mesh.Elems[tet].info < 0) return 100;
+        const int init = tet;
+        if (mesh.ishulltet(tet)) tet = mesh.getNeig(tet, 3);
+        int prev = -1;
+        for (int attempt = 0; attempt < maxSteps; ++attempt) {
+            if (tet < 0 || tet >= static_cast<int>(mesh.Elems.size()) || mesh.Elems[tet].info < 0) return 100;
+            if (mesh.ishulltet(tet)) return 1;
+            if (prev != -1 && tet == init) break;
+            double smallest = DBL_MAX;
+            int nextFace = -1;
+            int zero[2] = {-1, -1};
+            const int* fm = mesh.Elems[tet].form;
+            for (int f = 0; f < 4; ++f) {
+                if (mesh.getNeig(tet, f) == prev) continue;
+                const int b = fm[kDncVerts[f][0]], c = fm[kDncVerts[f][1]], d = fm[kDncVerts[f][2]];
+                const double ori = GEOM_FUNC::orient3d(
+                    mesh.Nodes[b].pt, mesh.Nodes[c].pt, mesh.Nodes[d].pt, const_cast<double*>(pt));
+                if (ori < 0.0) {
+                    if (firstSep) { nextFace = f; break; }
+                    const double val = ori / std::max(mesh.calArea(mesh.Nodes[b].pt, mesh.Nodes[c].pt, mesh.Nodes[d].pt), 1e-30);
+                    if (val < smallest) { smallest = val; nextFace = f; }
+                } else if (ori == 0.0) {
+                    if (zero[0] == -1) zero[0] = f;
+                    else if (zero[1] == -1) zero[1] = f;
+                    else {
+                        const int ib = kDncVerts[f][0], ic = kDncVerts[f][1];
+                        if (ib != zero[0] && ib != zero[1]) dupNode = b;
+                        else if (ic != zero[0] && ic != zero[1]) dupNode = c;
+                        else dupNode = d;
+                        return -1;
+                    }
+                }
+            }
+            if (nextFace != -1) { prev = tet; tet = mesh.getNeig(tet, nextFace); continue; }
+            if (zero[0] != -1 && zero[1] == -1) return (zero[0] + 1) << 4;
+            if (zero[0] != -1 && zero[1] != -1) {
+                int b = -1, c = -1;
+                for (int i = 3; i >= 0; --i) if (i != zero[0] && i != zero[1]) {
+                    if (b == -1) b = i; else c = i;
+                }
+                return (b << 2) | c;
+            }
+            return 1;
+        }
+        return 100;
+    }
 
     void operator()(int node, int& hint) {
-        // Reuse request storage: the initial pass only needs coordinates, the
-        // original node ID (symbolic perturbation), and one location hint.
-        plan.request.node = node;
-        plan.request.seeds[0] = liveHint(mesh, hint);
-        for (int axis = 0; axis < 3; ++axis) plan.request.point[axis] = mesh.Nodes[node].pt[axis];
-        plan.nodeInfo.index(mesh.Nodes.size());
-        if (findBWCavity(mesh, plan) == BWStatus::Ready &&
-            prepareBWFill(mesh, plan, true) != BWStatus::Ready) {
-            // A coplanar or constrained cavity needs the full correction path.
-            plan.status = BWStatus::Ready;
-            plan.cavity.clear(); plan.faces.clear(); plan.newElements.clear();
-            if (adjustBWCavity(mesh, plan) == BWStatus::Ready) prepareBWFill(mesh, plan);
+        const double* pt = mesh.Nodes[node].pt;
+        int tet = (lastTet >= 0 && lastTet < static_cast<int>(mesh.Elems.size()) &&
+                   mesh.Elems[lastTet].info >= 0 && !mesh.ishulltet(lastTet))
+                  ? lastTet : liveHint(mesh, hint);
+        const int seedBackup = tet;
+        int dupNode = -1;
+        int loc = walkPoint<true>(tet, pt, dupNode);
+        if (loc == 100) {
+            tet = seedBackup;
+            loc = walkPoint<false>(tet, pt, dupNode);
         }
-        if (plan.status == BWStatus::Ready) {
-            slots.clear();
-            // Planning is complete and no reader is active. Reuse cavity cells
-            // directly; their vertices, geometry and boundary adjacency have
-            // already been copied into faces. Only the excess needs allocation
-            // or recycling. A constrained internal face must keep its old cell.
-            bool reuse = true;
-            for (const BWFace& face : plan.faces)
-                if (face.outside >= 0 && (plan.tetInfo[face.outside] & (int64_t(1) << 29))) { reuse = false; break; }
-            // Borrowed flags belong to live old cells. Restore before any of
-            // those slots can be overwritten or returned to the vacancy queue.
-            plan.tetInfo.clear();
-            const size_t reused = reuse ? std::min(plan.cavity.size(), plan.faces.size()) : 0;
-            slots.insert(slots.end(), plan.cavity.begin(), plan.cavity.begin() + reused);
-            for (size_t f = reused; f < plan.faces.size(); ++f) slots.push_back(mesh.addElem());
-            if (mesh.QuantityControl)
-                for (size_t i = 0; i < reused; ++i) --mesh.GeoNum[mesh.Elems[slots[i]].geo];
-            plan.cavity.erase(plan.cavity.begin(), plan.cavity.begin() + reused);
-            commitBW(mesh, plan, node, slots);
-            finishBW(mesh, plan);
+        if (loc == -1) {
+            mesh.Nodes[node].info = dupNode + 1;
+            hint = dupNode;
+            if (mesh.infolevel > 0)
+                mesh.meshLogger->warn("Duplicate point {} and {}", node, dupNode);
+            return;
         }
-        else plan.tetInfo.clear();
-        recordInitialResult(mesh, plan, hint);
+        if (loc == 100)
+            throw std::runtime_error("BW could not locate input point " + std::to_string(node));
+
+        touchedTets.clear();
+        cavity.clear();
+        cavBndMask.clear();
+        auto enqueueCav = [&](int t) {
+            int32_t& inf = mesh.Elems[t].info;
+            if (inf & kCavBit) return;
+            if (!(inf & kTestedBit)) touchedTets.push_back(t);
+            inf = kTestedBit | kCavBit | static_cast<int32_t>(cavity.size());
+            cavity.push_back(t);
+            cavBndMask.push_back(0);
+        };
+
+        if (loc == 1) {
+            enqueueCav(tet);
+        } else if (loc > 15) {
+            enqueueCav(tet);
+            enqueueCav(mesh.getNeig(tet, (loc >> 4) - 1));
+        } else {
+            int p2 = (loc & 12) >> 2, p3 = loc & 3;
+            int p0 = 0, p1 = 0;
+            DDNC(p0, p1, p2, p3);
+            const int first = mesh.Elems[tet].form[p0];
+            int end = mesh.Elems[tet].form[p1];
+            const int a = mesh.Elems[tet].form[p2], b = mesh.Elems[tet].form[p3];
+            shell.clear();
+            shell.push_back(tet);
+            int cur = tet;
+            while (end != first) {
+                const int face = mesh.getNeigOrd(cur, p0);
+                cur = mesh.getNeig(cur, p0);
+                if (cur < 0 || mesh.Elems[cur].info < 0 || shell.size() > 10000)
+                    throw std::runtime_error("Invalid edge shell during BW input point " + std::to_string(node));
+                end = mesh.Elems[cur].form[face];
+                for (int i = 0; i < 4; ++i)
+                    if (i != face && mesh.Elems[cur].form[i] != a && mesh.Elems[cur].form[i] != b) { p0 = i; break; }
+                shell.push_back(cur);
+            }
+            for (int t : shell) enqueueCav(t);
+        }
+
+        // BFS Delaunay cavity expansion with exact symbolic perturbation.
+        for (size_t head = 0; head < cavity.size(); ++head) {
+            const int ct = cavity[head];
+            for (int f = 0; f < 4; ++f) {
+                const int next = mesh.getNeig(ct, f);
+                if (next < 0 || mesh.Elems[next].info < 0) {
+                    clearTouched();
+                    throw std::runtime_error("Invalid mesh adjacency while planning BW input point " + std::to_string(node));
+                }
+                int32_t& ninf = mesh.Elems[next].info;
+                if (ninf & kCavBit) continue;
+                if (!(ninf & kTestedBit)) {
+                    ninf |= kTestedBit;
+                    touchedTets.push_back(next);
+                    const int* nf = mesh.Elems[next].form;
+                    bool include = false;
+                    if (!mesh.ishulltet(next)) {
+                        include = mesh.insphere_s(nf[0], nf[1], nf[2], nf[3], node) <= 0.0;
+                    } else {
+                        const double val = GEOM_FUNC::orient3d(
+                            mesh.Nodes[nf[0]].pt, mesh.Nodes[nf[1]].pt, mesh.Nodes[nf[2]].pt,
+                            const_cast<double*>(pt));
+                        include = val < 0.0;
+                        if (val == 0.0) {
+                            const int inner = mesh.getNeig(next, 3);
+                            const int* iv = mesh.Elems[inner].form;
+                            include = mesh.insphere_s(iv[0], iv[1], iv[2], iv[3], node) < 0.0;
+                        }
+                    }
+                    if (include) {
+                        ninf = kTestedBit | kCavBit | static_cast<int32_t>(cavity.size());
+                        cavity.push_back(next);
+                        cavBndMask.push_back(0);
+                    } else {
+                        cavBndMask[head] |= static_cast<uint8_t>(1u << f);
+                    }
+                } else {
+                    cavBndMask[head] |= static_cast<uint8_t>(1u << f);
+                }
+            }
+        }
+
+        auto buildFaces = [&](bool fastMode, bool& visFailed) -> bool {
+            faces.clear();
+            visFailed = false;
+            for (size_t i = 0; i < cavity.size(); ++i) {
+                const int ct = cavity[i];
+                if (ct < 0) continue;
+                const uint8_t fmask = cavBndMask[i];
+                if (!fmask) continue;
+                const int* fm = mesh.Elems[ct].form;
+                for (int f = 0; f < 4; ++f) {
+                    if (!(fmask & (1u << f))) continue;
+                    const int out = mesh.getNeig(ct, f);
+                    const int outOrd = mesh.getNeigOrd(ct, f);
+                    if (fastMode && out >= 0 && (mesh.Elems[out].info & kCavBit)) {
+                        visFailed = true; return false;
+                    }
+                    int b = fm[kDncVerts[f][0]], c = fm[kDncVerts[f][1]], d = fm[kDncVerts[f][2]];
+                    if (b != mesh.ghost && c != mesh.ghost && d != mesh.ghost) {
+                        const double vol = GEOM_FUNC::orient3d(
+                            const_cast<double*>(pt), mesh.Nodes[b].pt, mesh.Nodes[d].pt, mesh.Nodes[c].pt);
+                        if (vol <= mesh.minVolume_bw) {
+                            visFailed = true; return false;
+                        }
+                    }
+                    if (b == mesh.ghost) { std::swap(b, d); std::swap(b, c); }
+                    else if (c == mesh.ghost) { std::swap(c, d); std::swap(c, b); }
+                    FastFace ff;
+                    ff.v[0] = b; ff.v[1] = c; ff.v[2] = d;
+                    ff.outside = out; ff.outsideFace = outOrd;
+                    ff.adj[0] = ff.adj[1] = ff.adj[2] = -1;
+                    ff.adjFace[0] = ff.adjFace[1] = ff.adjFace[2] = -1;
+                    faces.push_back(ff);
+                }
+            }
+            return !faces.empty();
+        };
+
+        bool visFailed = false;
+        bool built = buildFaces(true, visFailed);
+        if (!built && visFailed) {
+            adjQueued.assign(cavity.size(), 1);
+            adjQueue.clear();
+            adjQueue.reserve(cavity.size());
+            for (int i = 0; i < static_cast<int>(cavity.size()); ++i) adjQueue.push_back(i);
+            while (!adjQueue.empty()) {
+                const int idx = adjQueue.back(); adjQueue.pop_back();
+                adjQueued[idx] = 0;
+                const int oldtet = cavity[idx];
+                if (oldtet < 0) continue;
+                for (int j = 0; j < 4; ++j) {
+                    if (!(cavBndMask[idx] & (1u << j))) continue;
+                    const int outtet = mesh.getNeig(oldtet, j);
+                    if (outtet >= 0 && (mesh.Elems[outtet].info & kCavBit)) {
+                        const int outord = mesh.getNeigOrd(oldtet, j);
+                        cavBndMask[mesh.Elems[outtet].info & kCavIdxMask] &= static_cast<uint8_t>(~(1u << outord));
+                        cavBndMask[idx] &= static_cast<uint8_t>(~(1u << j));
+                        continue;
+                    }
+                    const int* fm = mesh.Elems[oldtet].form;
+                    const int b = fm[kDncVerts[j][0]], c = fm[kDncVerts[j][1]], d = fm[kDncVerts[j][2]];
+                    if (b == mesh.ghost || c == mesh.ghost || d == mesh.ghost) continue;
+                    const double ori = GEOM_FUNC::orient3d(
+                        const_cast<double*>(pt), mesh.Nodes[b].pt, mesh.Nodes[d].pt, mesh.Nodes[c].pt);
+                    if (ori <= mesh.minVolume_bw) {
+                        for (int k = 0; k < 4; ++k) {
+                            const int nb = mesh.getNeig(oldtet, k);
+                            if (nb < 0) continue;
+                            if (mesh.Elems[nb].info & kCavBit) {
+                                const int ni = mesh.Elems[nb].info & kCavIdxMask;
+                                cavBndMask[ni] |= static_cast<uint8_t>(1u << mesh.getNeigOrd(oldtet, k));
+                                if (!adjQueued[ni]) { adjQueue.push_back(ni); adjQueued[ni] = 1; }
+                            } else {
+                                mesh.Elems[nb].info &= kTestedBit;
+                            }
+                        }
+                        cavity[idx] = -1;
+                        mesh.Elems[oldtet].info &= kTestedBit;
+                        break;
+                    }
+                }
+            }
+            built = buildFaces(false, visFailed);
+        }
+        if (!built) {
+            clearTouched();
+            throw std::runtime_error("BW could not insert input point " + std::to_string(node));
+        }
+
+        // Pair cavity boundary edges (fast dense path for <= 32 vertices).
+        if (mesh.Nodes.size() >= localVertStamp.size()) {
+            const size_t ns = std::max(mesh.Nodes.size() * 2, localVertStamp.size() * 2);
+            localVertStamp.resize(ns, 0);
+            localVertId.resize(ns, 0);
+        }
+        bool paired = false;
+        if (faces.size() <= 60) {
+            if (++localVertEpoch == 0) { std::fill(localVertStamp.begin(), localVertStamp.end(), 0); localVertEpoch = 1; }
+            int vCount = 0;
+            bool denseOk = true;
+            denseVerts.resize(faces.size());
+            for (size_t i = 0; i < faces.size() && denseOk; ++i) {
+                for (int j = 0; j < 3; ++j) {
+                    const int vid = faces[i].v[j];
+                    if (localVertStamp[vid] != localVertEpoch) {
+                        if (vCount >= 32) { denseOk = false; break; }
+                        localVertStamp[vid] = localVertEpoch;
+                        localVertId[vid] = static_cast<uint8_t>(vCount++);
+                    }
+                    denseVerts[i][j] = localVertId[vid];
+                }
+            }
+            if (denseOk) {
+                if (++denseEdgeEpoch == (1u << 23)) { denseEdges.fill(0); denseEdgeEpoch = 1; }
+                const uint32_t ep = denseEdgeEpoch << 9;
+                size_t unpaired = 0;
+                bool manifold = true;
+                for (size_t i = 0; i < faces.size() && manifold; ++i) {
+                    for (int side = 0; side < 3; ++side) {
+                        int a = denseVerts[i][(side + 1) % 3], b = denseVerts[i][(side + 2) % 3];
+                        if (a > b) std::swap(a, b);
+                        uint32_t& entry = denseEdges[a * 32 + b];
+                        if ((entry & ~511u) != ep) {
+                            entry = ep | static_cast<uint32_t>(i * 3 + side + 1);
+                            ++unpaired;
+                        } else {
+                            if (entry & 256u) { manifold = false; break; }
+                            const unsigned prev = (entry & 255u) - 1;
+                            const int pf = static_cast<int>(prev / 3), ps = static_cast<int>(prev % 3);
+                            entry |= 256u; --unpaired;
+                            faces[i].adj[side] = pf; faces[i].adjFace[side] = ps + 1;
+                            faces[pf].adj[ps] = static_cast<int>(i); faces[pf].adjFace[ps] = side + 1;
+                        }
+                    }
+                }
+                paired = manifold && unpaired == 0;
+            }
+        }
+        if (!paired) {
+            fallbackEdges.clear();
+            size_t unpaired = 0;
+            bool manifold = true;
+            for (int i = 0; i < static_cast<int>(faces.size()) && manifold; ++i) {
+                for (int side = 0; side < 3; ++side) {
+                    int a = faces[i].v[(side + 1) % 3], b = faces[i].v[(side + 2) % 3];
+                    if (a > b) std::swap(a, b);
+                    const uint64_t key = (uint64_t(uint32_t(a)) << 32) | uint32_t(b);
+                    bool ins = false;
+                    auto& slot = fallbackEdges.insert(key, i, side, ins);
+                    if (ins) ++unpaired;
+                    else {
+                        if (slot.paired) { manifold = false; break; }
+                        slot.paired = true; --unpaired;
+                        faces[i].adj[side] = slot.face; faces[i].adjFace[side] = slot.side + 1;
+                        faces[slot.face].adj[slot.side] = i; faces[slot.face].adjFace[slot.side] = side + 1;
+                    }
+                }
+            }
+            paired = manifold && unpaired == 0;
+        }
+        if (!paired) {
+            clearTouched();
+            throw std::runtime_error("BW boundary pairing failed for input point " + std::to_string(node));
+        }
+
+        // Compact live cavity slots, clear flags, reuse slots in-place.
+        size_t liveCavCount = 0;
+        for (int t : cavity) if (t >= 0) cavity[liveCavCount++] = t;
+        cavity.resize(liveCavCount);
+        clearTouched();
+
+        slots.clear();
+        const size_t reused = std::min(cavity.size(), faces.size());
+        for (size_t i = 0; i < reused; ++i) slots.push_back(cavity[i]);
+        for (size_t i = reused; i < faces.size(); ++i) {
+            if (!freeElems.empty()) {
+                slots.push_back(freeElems.back());
+                freeElems.pop_back();
+            } else {
+                slots.push_back(static_cast<int>(mesh.Elems.size()));
+                mesh.Elems.push_back(Elem());
+            }
+        }
+
+        int ghostRep = -1;
+        int nonHullRep = -1;
+        for (size_t i = 0; i < faces.size(); ++i) {
+            const FastFace& ff = faces[i];
+            const int slot = slots[i];
+            Elem& el = mesh.Elems[slot];
+            el.form[0] = node; el.form[1] = ff.v[0]; el.form[2] = ff.v[1]; el.form[3] = ff.v[2];
+            el.info = 0; el.geo = -1; el.q = -1.0;
+            el.neig[0] = (ff.outside >= 0) ? ((static_cast<int32_t>(ff.outside) << 2) | ff.outsideFace) : -1;
+            el.neig[1] = (static_cast<int32_t>(slots[ff.adj[0]]) << 2) | ff.adjFace[0];
+            el.neig[2] = (static_cast<int32_t>(slots[ff.adj[1]]) << 2) | ff.adjFace[1];
+            el.neig[3] = (static_cast<int32_t>(slots[ff.adj[2]]) << 2) | ff.adjFace[2];
+            if (ff.outside >= 0) mesh.Elems[ff.outside].neig[ff.outsideFace] = static_cast<int32_t>(slot) << 2;
+            if (ff.v[2] == mesh.ghost) ghostRep = slot;
+            else nonHullRep = slot;
+        }
+        mesh.Nodes[node].tet = nonHullRep >= 0 ? nonHullRep : slots.back();
+        if (ghostRep >= 0) mesh.Nodes[mesh.ghost].tet = ghostRep;
+        lastTet = nonHullRep >= 0 ? nonHullRep : slots.back();
+        hint = node;
+
+        for (size_t i = reused; i < cavity.size(); ++i) {
+            const int delT = cavity[i];
+            Elem& el = mesh.Elems[delT];
+            el.form[0] = el.form[1] = el.form[2] = el.form[3] = -1;
+            el.neig[0] = el.neig[1] = el.neig[2] = el.neig[3] = -1;
+            el.info = -1; el.geo = -1; el.q = -1.0;
+            freeElems.push_back(delT);
+        }
     }
 };
+constexpr int SerialDelaunayInserter::kDncVerts[4][3];
 }
 
-void insertDelaunayPointsSerial(DT& mesh, const std::vector<int>& order) {
+void insertDelaunayPointsSerial(DT& mesh, const std::vector<int>& order,
+                                const double* filterMin, const double* filterMax) {
     MeshStageLog stageLog(mesh, "Delaunay insertion", 2);
     if (order.size() <= 4) return;
     if (mesh.infolevel > 0) mesh.meshLogger->debug("Incremental insert points.");
-    // This batch uses only original input coordinates. Restore before AddBox,
-    // which inserts points outside minW/maxW, and before later mesh stages.
-    dt::GEOM_FUNC::PredicateFilterScope predicateFilter(mesh.minW, mesh.maxW);
+    // Filter bounds must enclose every vertex in the live triangulation (including box corners).
+    const double* lo = filterMin ? filterMin : mesh.minW;
+    const double* hi = filterMax ? filterMax : mesh.maxW;
+    dt::GEOM_FUNC::PredicateFilterScope predicateFilter(lo, hi);
     SerialDelaunayInserter insertSerial(mesh);
     int anchor = order[0];
     for (int i = 4; i < static_cast<int>(order.size()); ++i) insertSerial(order[i], anchor);
+    // Refresh P2T in one linear pass instead of scattered writes per cavity face.
+    for (int t = 0; t < static_cast<int>(mesh.Elems.size()); ++t) {
+        if (mesh.isDelEle(t) || mesh.ishulltet(t)) continue;
+        for (int j = 0; j < 4; ++j) mesh.Nodes[mesh.Elems[t].form[j]].tet = t;
+    }
 }
 
 void insertDelaunayPointsParallel(DT& mesh, const std::vector<int>& order) {

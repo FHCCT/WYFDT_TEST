@@ -480,11 +480,10 @@ int DT::addNode(bool UseVacancy) {
 		Nodes[newN].pt[0] = 0;
 		Nodes[newN].pt[1] = 0;
 		Nodes[newN].pt[2] = 0;
-		Nodes[newN].space = 0;
+		Nodes[newN].space = 0.0f;
 		Nodes[newN].info = 0;
 		Nodes[newN].tet = 0;
 		Nodes[newN].type = 0;
-		Nodes[newN].occupying.store(-1);
 	}
 	else {
 		newN = Nodes.size();
@@ -526,11 +525,10 @@ int DT::addNode(double x, double y, double z, double space, bool UseVacancy) {
 		Nodes[newN].pt[0] = x;
 		Nodes[newN].pt[1] = y;
 		Nodes[newN].pt[2] = z;
-		Nodes[newN].space = space;
+		Nodes[newN].space = static_cast<float>(space);
 		Nodes[newN].info = 0;
 		Nodes[newN].tet = 0;
 		Nodes[newN].type = 0;
-		Nodes[newN].occupying.store(-1);
 	}
 	else {
 		newN = Nodes.size();
@@ -578,8 +576,8 @@ bool DT::bond(int t1, int t2) {
 
 void DT::bond(int t1, int nig1, int t2, int nig2) {
 	if (t1 != -1 && t2 != -1) {
-		Elems[t1].neig[nig1] = ((int64_t)t2 << 2) | nig2;
-		Elems[t2].neig[nig2] = ((int64_t)t1 << 2) | nig1;
+		Elems[t1].neig[nig1] = (static_cast<int32_t>(t2) << 2) | nig2;
+		Elems[t2].neig[nig2] = (static_cast<int32_t>(t1) << 2) | nig1;
 	}
 	else if (t1 == -1) {
 		Elems[t2].neig[nig2] = -1;
@@ -623,10 +621,6 @@ int DT::isNod_in_Tet(int iNod, int tet)
 	return -1;//Node don't int tet
 }
 
-bool DT::isDelEle(int E) {
-	return Elems[E].info < 0;
-}
-
 void DT::DelEle(int E) {
 	if (isDelEle(E))return;
 	Elems[E].form[0] = Elems[E].form[1] = Elems[E].form[2] = Elems[E].form[3] = -1;
@@ -636,27 +630,15 @@ void DT::DelEle(int E) {
 	return;
 }
 
-bool DT::isDelNod(int N) {
-	bool result;
-#pragma omp critical
-	{
-		result = Nodes[N].info < 0;
-	}
-	return result;
-}
-
 void DT::DelNod(int N) {
 	if (isDelNod(N))
 		return;
-#pragma omp critical
-	{
-		Nodes[N].pt[0] = Nodes[N].pt[1] = Nodes[N].pt[2] = 0;
-		Nodes[N].space = 0;
-		Nodes[N].tet = -1;
-		Nodes[N].info = -1;
-		Nodes[N].type = 0;
-		Nvacancy.push(N);//Collect delete id
-	}
+	Nodes[N].pt[0] = Nodes[N].pt[1] = Nodes[N].pt[2] = 0;
+	Nodes[N].space = 0;
+	Nodes[N].tet = -1;
+	Nodes[N].info = -1;
+	Nodes[N].type = 0;
+	Nvacancy.push(N);//Collect delete id
 	return;
 }
 
@@ -700,39 +682,6 @@ bool DT::isBndEdg(const int p1, const int p2) {
 }
 bool DT::isBndTri(const int p1, const int p2, const int p3) {
 	return BndTri.find(p1, p2, p3) != nullptr;
-}
-int DT::getoppoP(int tet, int i) {
-	return Elems[getNeig(tet, i)].form[getNeigOrd(tet, i)];
-}
-int DT::setP2T(int p, int t) {
-	return Nodes[p].tet = t;
-}
-int DT::getP2T(int p) {
-	return Nodes[p].tet;
-}
-bool DT::isbndpnt(int i) {
-	return Nodes[i].type > 0;
-}
-void DT::setbndpnt(int i) {
-	Nodes[i].type = 1;
-	return;
-}
-void DT::clearbndpnt(int i) {
-	Nodes[i].type = 0;
-	return;
-}
-bool DT::isFacetpnt(int i) {
-	return Nodes[i].type == 1;
-}
-
-bool DT::isSegmentpnt(int i) {
-	return Nodes[i].type == 3;
-}
-
-bool DT::isCornerpnt(int i) {
-	if (Nodes[i].type == 2 || Nodes[i].type > 3)
-		return true;
-	return false;
 }
 
 //Clean up empty bodies and points

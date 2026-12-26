@@ -1,3 +1,6 @@
+#ifdef _MSC_VER
+#pragma fp_contract(off)
+#endif
 /*****************************************************************************/
 /*                                                                           */
 /*  Routines for Arbitrary Precision Floating-point Arithmetic               */
@@ -2103,8 +2106,6 @@ namespace dt {
 
         namespace {
             const double noStaticFilter = std::numeric_limits<double>::infinity();
-            thread_local double orientStaticBound = noStaticFilter;
-            thread_local double sphereStaticBound = noStaticFilter;
 
             // Round upward even when the intermediate product is subnormal.
             double upperProduct(double a, double b) {
@@ -2114,6 +2115,8 @@ namespace dt {
                 return std::nextafter(a + b, noStaticFilter);
             }
         }
+        thread_local double orientStaticBound = noStaticFilter;
+        thread_local double sphereStaticBound = noStaticFilter;
 
         PredicateFilterScope::PredicateFilterScope(const double lower[3], const double upper[3])
             : previousOrient(orientStaticBound), previousSphere(sphereStaticBound) {
@@ -2145,7 +2148,7 @@ namespace dt {
             sphereStaticBound = previousSphere;
         }
 
-		REAL orient3d(REAL* pa, REAL* pb, REAL* pc, REAL* pd)
+		REAL orient3d_slow(REAL* pa, REAL* pb, REAL* pc, REAL* pd)
 		{
 			REAL adx, bdx, cdx, ady, bdy, cdy, adz, bdz, cdz;
 			REAL bdxcdy, cdxbdy, cdxady, adxcdy, adxbdy, bdxady;
@@ -2173,8 +2176,6 @@ namespace dt {
 			det = adz * (bdxcdy - cdxbdy)
 				+ bdz * (cdxady - adxcdy)
 				+ cdz * (adxbdy - bdxady);
-
-            if (det > orientStaticBound || -det > orientStaticBound) return det;
 
 			REAL permanent, errbound;
 			permanent = (Absolute(bdxcdy) + Absolute(cdxbdy)) * Absolute(adz)
@@ -3964,7 +3965,7 @@ namespace dt {
 			return insphereexact(pa, pb, pc, pd, pe);
 		}
 
-		REAL insphere(REAL* pa, REAL* pb, REAL* pc, REAL* pd, REAL* pe)
+		REAL insphere_slow(REAL* pa, REAL* pb, REAL* pc, REAL* pd, REAL* pe)
 		{
 			REAL aex, bex, cex, dex;
 			REAL aey, bey, cey, dey;
@@ -4025,7 +4026,6 @@ namespace dt {
 			dlift = dex * dex + dey * dey + dez * dez;
 
 			det = (dlift * abc - clift * dab) + (blift * cda - alift * bcd);
-            if (det > sphereStaticBound || -det > sphereStaticBound) return det;
 
 			aezplus = Absolute(aez);
 			bezplus = Absolute(bez);

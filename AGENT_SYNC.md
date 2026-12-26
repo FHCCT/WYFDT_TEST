@@ -1,5 +1,22 @@
 # 当前快照
 
+2026-12-27 已完成纯串行深度提速与核心结构体瘦身（二期改造全部落地并重建 `build/Release/dt.exe`，7 组算例单线程 + `wall` 4 线程回归全部通过独立 Python 9 项校验 PASS）：
+1. **核心结构体瘦身（`src/dt_define.h` 等全仓同步）**：
+   - `Node`：**`48B → 40B`**（`-16.7%`）：`space` 改为 `float`，移除 `std::atomic<int> occupying` 及自定义拷贝构造/赋值，`static_assert(sizeof(Node) == 40)` 且 `std::is_trivially_copyable`；原 `occupying` 调用点（`dt.h`/`dt_opt.cpp`/`dt.cpp`/`dt_func.cpp`/`dt_omp.cpp`）统一改为无开销串行桩 `tryOccupyNode`/`clearOccupyNode`。
+   - `Elem`：**`72B → 48B`**（`-33.3%`，每 4 个单元严丝合缝占满 3 条 64B 缓存行）：`neig[4]` 与 `info` 改为有符号 `int32_t`（保留 `-1` / `>= 0` 语义，支持最大 5.36 亿四面体），`q` 保持 `double`，移除自定义拷贝构造，`static_assert(sizeof(Elem) == 48)` 且 `std::is_trivially_copyable`；`dt.cpp` 中 `findSphere_pnt`/`findSphere_tri` 访问位由 bit 31 迁至 bit 27 避免误触 `info < 0` 删除标记；全仓 `neig` 位移写入（`dt.cpp`/`dt_func.cpp`/`dt_bw.cpp`/`dt_local_remesh.cpp`/`dt_interior_repair.cpp`）同步收敛为 `int32_t`。
+   - 网格核心数组内存占用整体下降 **~31.7%**（`wall` 峰值 `111 MB → 75.8 MB`），且 `std::vector` 扩容与快照拷贝可退化为 `memcpy`。
+2. **编译、无约束插点与纯串行带约束加密**：
+   - MSVC Release 开启 `/GL`、`/LTCG`、`/arch:AVX2`（`predicates.cpp` 顶部 `#pragma fp_contract(off)` 保证 Shewchuk 严格精度）；`orient3d`/`insphere` 静态过滤快路径及高频访问器内联至头文件；移除 `isDelNod` 全局临界区锁。
+   - `BndPntInst` 前移 2× 包围盒 8 点至真实点插入前，并改为**直接原位纯串行无约束 BW 插点器**（`SerialDelaunayInserter` 直接在 `int32_t Elem::info` 打标、原位复用空腔槽位 + LIFO 回收栈 + 小空腔稠密边配对 + 收尾线性刷 `P2T`），单线程 `Boundary points` 从 `0.655s → 0.251s`（`323k 点/秒`，逼近同机单线程 Gmsh-HXT 的 `0.226s / 359k`）。
+   - `MeshRefine` 纯串行 4-bit 约束面编码 + 原位槽位复用带约束 BW + 30-bit Morton 排序 `activeTets` + 统一 $\sqrt{2/3}$ Lipschitz 尺寸场，单线程 `Refinement` 从 `3.268s → 1.257s`（**`116.3k 点/秒`、`947k 四面体/秒`，反超同机单线程 Gmsh-HXT 的 `115.0k 点/秒`**）。
+3. **单线程（1 线程）实测（1.05/99，全部 9 项校验 PASS）**：
+   - `wall`：`Boundary points 0.251s` + `Boundary recovery 0.143s` + `Classify 0.093s` + `Refinement 1.257s` → **`Generation 1.745s`（`68.24 W/s`，反超 HXT `63.0 W/s`）**，`Optimization 1.628s`，**总耗时 `3.450s`**（`83/51/0`，`avg=0.294`；4 线程 `3.406s` 结果一致）。
+   - `thick`：总 **`4.03s`**（生成 `1.82s`，`84/53/0`）；`thin`：总 **`3.96s`**（生成 `1.78s`，`84/52/1`）；`mix100`：总 **`4.51s`**（生成 `2.03s`，`83/51/0`）。
+   - `tip`：总 **`6.54s`**（生成 `1.76s`，`196/124/11`，局部 `ratio>2=80, >3=0`）；`point`：总 **`5.57s`**（生成 `1.77s`，`194/130/29`，局部 `ratio>2=18, >3=0`）。
+   - 默认分支 `wall.vtk 1.1/0.1`（1 线程）：生成 `2.71s → 1.27s`（`Refinement 1.83s → 0.78s`），优化 `14.84s`，总 `16.17s`，`661,892` 单元，最小二面角 `7.77°`，PASS。
+
+2026-12-26 单侧压力测试见 `test/9yuan/upper100/` 和 section.png。只细分叶片尾缘较高 Z 的上侧，下侧与公共边不变，上下边长中位数比约 1:100.25。使用 17:35 Release，1.05/99、4 线程。建议重点回归 tip.vtk（三角形源）和 point.vtk（点源）。未改算法。
+
 2026-12-26 已重建 Release。仅移除 optlevel 99 局部修复的全局新增点和新增单元预算，保留几何、质量验收、局部搜索及停止条件。测试输出位于 `test/9yuan/source100/no_limit/`。混合组插点 641→801，S>0.9 从 133 降至 81，其中接触新表面点的超标数 49→0。
 
 2026-12-26 变密度压力测试在 `test/9yuan/random_density/`，保留 6 份局部细分输入、7 份输出和日志。用 17:05 Release，1.05/99、4 线程。未改算法。重点回归 spots4_out.vtk 和 same4_out.vtk，各有 1 个 S>0.99 的近退化正体积四面体，均由原边界四点构成。
@@ -21,6 +38,16 @@
 本地脚本 `test/9yuan/check_quality.py` 使用 NumPy 和 VTK，按 Fluent Meshing 等体积法分别统计线性四面体和三角形（默认阈值 `>=`）；另在 `test/opt99_exp/verify_and_diagnose.py` 提供严格 `> 0.9` 与 9 项独立几何拓扑校验脚本。`/test` 已被 Git 忽略。
 
 # 近期交接
+
+- 2026-12-27 完成核心结构体瘦身与直接原位串行无约束 BW 插点（`Node` `48B→40B`、`Elem` `72B→48B`，均满足 `std::is_trivially_copyable` 静态断言；全仓 `occupying`/`int32_t neig`/`int32_t info` 及 `findSphere_*` bit 31→27 同步收敛）。单线程 `wall.vtk`：`Boundary points` 再降至 `0.251s`（`323k 点/秒`），`Refinement` 降至 `1.257s`（`116.3k 点/秒`、`947k 四面体/秒`，反超同机单线程 Gmsh-HXT 的 `115.0k 点/秒`），`Generation` 降至 **`1.745s`（`68.24 W/s`，反超 HXT `63.0 W/s`）**，`Optimization` 降至 `1.628s`，全流程 **`3.450s`**（`83/51/0`，`avg=0.294`）。全部 7 组单线程算例 + 4 线程 `wall` 独立 Python 9 项校验全 PASS。
+
+- 2026-12-26 完成纯串行无结构体风险深度提速（`/GL` `/LTCG` `/arch:AVX2`、`orient3d`/`insphere` 静态过滤头文件内联、`isDelNod` 去锁与高频访问器内联、`AddBox(2.0)` 前移至插点前、纯串行 4-bit 约束面编码 + 原位复用槽位带约束 BW + Morton 排序 `activeTets` 加密）。单线程 `wall.vtk` 生成从 `4.34s` 压至 **`1.89s`**（`Refinement 3.27s→1.33s`，`108.7k 点/秒`，已逼近同机单线程 Gmsh-HXT 的 `115k 点/秒`，总生成速度 `623k 四面体/秒` 持平 HXT 的 `630k`），全流程（含优化）单线程 `wall 3.82s`、`point 5.96s`、`tip 6.35s`，7 组算例独立 Python 9 项校验全 PASS。尚未改动 `Node`/`Elem` 核心结构体。
+
+- 2026-12-26 完成第 2 档低风险优化提速（修改 `src/dt_opt.cpp`、`src/dt_local_remesh.cpp`，已重建 `build/Release/dt.exe`）：匀化翻转门槛收至 `q<0.35` 并复用 CSR 表做稀疏尾部二次光顺（`q<0.40`）；轮次快照改为按需延迟捕获、无接受跳过回拷（空退出轮降至 `0.009s`）并收紧多轮早停与防尾退化；局部优化复用单 `workTrial` 消除重复 `buildTrialDT`、精简候选/空腔数并跳过大块重剖。6 算例全部通过 Python 9 项校验：`wall` 总耗时压进 6 秒（`6.37s→5.80s`，优化 `2.37s→1.76s`，`82/51/0`），`mix100` `81/51/0`（`8.41s→7.64s`），`tip` `162/101/11`（`9.52s→8.83s`），`point` `178/116/18`（`10.17s→8.05s`，优化再降 36% 且 `>0.95`/`>0.99`/局部过渡全线更优）。
+
+- 2026-12-26 按用户要求清理 `build/optroute/`（释放 ~2.9 GB），将生成期改为**全局统一的正四面体 Lipschitz 包络布点规则**（覆盖所有 `optlevel` 含默认 `1.1/0.1` 分支，复用 `--size`/`--growsize`/`--minEdge`/`--maxEdge`），并将优化器精简为纯粹通用的局部操作组合（撤销了此前所有特化的 Tier-2、2 点连插、星形重生、尖楔识别与 `planFixedCavity`，`src/dt.h` 归零，源码净改动约 180 行）。重建 `build/Release/dt.exe` 后 7 组算例（`tip`/`point`/`wall`/`mix100`/`thin`/`thick` + `default 1.1/0.1`）全部通过 Python 9 项校验：`tip`/`point` 优化提速 7–8×（`44.8s→5.5s` / `44.5s→6.2s`），源附近相邻尺寸比 `>2` 的面减少 81–86%（`>3` 归零），常规算例 `wall` 保持 `81/51/0` 零膨胀，默认分支总耗时 `14.65s→12.24s`。
+
+- 2026-12-26 upper100 在 Y≈5，三角形源父面 133291/135931/138439，分别对应 thick/thin/tip。厚度 0.11484/0.05220/0.02088 时，距源中心 0.2 内超标数为 0/1/80。point 厚度 0.01545，局部超标 114。tip 和 point 全局 >0.99 各 13/17，均在源附近。所有算例正体积、边界、面配对和总体积复核通过。
 
 - 2026-12-26 dt_local_remesh.cpp 中 optimizeSkewLocalCluster 和 commitPrivateSkewPatch 不再检查或扣减主网格插点及单元增长额度。mix100 1.05/99、4 线程，1243751 个正体积单元，平均 0.307226，最大 0.967577，边界和面配对通过。wall、point100、tri100 输出 SHA-256 均与各自旧版一致。
 

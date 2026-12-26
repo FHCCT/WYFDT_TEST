@@ -105,7 +105,7 @@ bool DT::rescueInteriorPlan(BWPlan& plan, int seed, int& plansLeft, int& smoothL
                 }
                 local.Elems.emplace_back(0,ids[0],ids[1],ids[2]);
                 Elem& e=local.Elems.back(); e.geo=region;
-                for (int k=0;k<3;++k) e.neig[k+1]=(int64_t(f.adjacent[k])<<2)|f.adjacentFace[k];
+                for (int k=0;k<3;++k) e.neig[k+1]=(static_cast<int32_t>(f.adjacent[k])<<2)|f.adjacentFace[k];
             }
             local.Nodes[0].tet=0;
             if (local.smooth_sus(0,1e-12)) {

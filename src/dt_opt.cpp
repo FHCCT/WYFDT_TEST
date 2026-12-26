@@ -246,6 +246,7 @@ struct SkewMeshSnapshot {
     int tempFlipTime = 0;
     std::vector<std::array<int, 3>> flipRecall;
     std::vector<DT::SusIdleState> idleStates;
+    std::unordered_set<int> protectedNodes;
     DT::SkewQuality quality;
     bool valid = false;
 
@@ -266,6 +267,7 @@ struct SkewMeshSnapshot {
         tempFlipTime = mesh.tempfliptime;
         flipRecall = mesh.flipnmRecll;
         idleStates = mesh.susIdleStates;
+        protectedNodes = mesh.skewProtectedNodes;
         quality = q;
         valid = true;
     }
@@ -287,7 +289,8 @@ struct SkewMeshSnapshot {
         mesh.topologyRemeshTrialBudget = remeshTrialBudget;
         mesh.tempfliptime = tempFlipTime;
         mesh.flipnmRecll = flipRecall;
-        mesh.susIdleStates = idleStates;
+        mesh.susIdleStates = consume ? std::move(idleStates) : idleStates;
+        mesh.skewProtectedNodes = consume ? std::move(protectedNodes) : protectedNodes;
         if (consume) valid = false;
     }
 };
@@ -500,10 +503,31 @@ int DT::VolumeSkewnessOptPass(Args& args) {
                     }
                 }
             }
-            if (comp.size() <= 6) {
+            if (comp.size() <= 8) {
                 clusters.push_back(std::move(comp));
             } else {
-                for (int t : comp) clusters.push_back(std::vector<int>(1, t));
+                // Partition large connected bad components into compact local blocks (up to 8 tets)
+                // to avoid redundant overlapping patches.
+                std::stable_sort(comp.begin(), comp.end(), [&](int a, int b) {
+                    return Elems[a].q < Elems[b].q;
+                });
+                std::unordered_set<int> remaining(comp.begin(), comp.end());
+                constexpr size_t maxBlock = 8;
+                for (int cseed : comp) {
+                    if (!remaining.count(cseed)) continue;
+                    std::vector<int> block(1, cseed);
+                    remaining.erase(cseed);
+                    for (size_t head = 0; head < block.size() && block.size() < maxBlock; ++head) {
+                        const int cur = block[head];
+                        for (int f = 0; f < 4 && block.size() < maxBlock; ++f) {
+                            const int nb = getNeig(cur, f);
+                            if (!remaining.count(nb)) continue;
+                            block.push_back(nb);
+                            remaining.erase(nb);
+                        }
+                    }
+                    clusters.push_back(std::move(block));
+                }
             }
         }
         return clusters;
@@ -579,32 +603,43 @@ int DT::VolumeSkewnessOptPass(Args& args) {
         std::vector<StarFace> starFaces;
         std::vector<double> trialQ;
 
-        auto runIdealApexSweep = [&](double omegaPrimary, double minQCutoff = 1.0) -> int {
+        bool starBuilt = false;
+        std::vector<int> tailVerts;
+        auto runIdealApexSweep = [&](double omegaPrimary, double minQCutoff = 1.0,
+                                     const std::vector<int>* activeList = nullptr,
+                                     std::vector<int>* recordBelowList = nullptr,
+                                     double recordBelowCutoff = 0.0) -> int {
             const int nNodes = static_cast<int>(Nodes.size());
             const int nElems = static_cast<int>(Elems.size());
-            starOff.assign(nNodes + 1, 0);
-            for (int t = 0; t < nElems; ++t) {
-                if (isDelEle(t) || isvirtualtet(t) || ishulltet(t)) continue;
-                for (int j = 0; j < 4; ++j) {
-                    const int v = Elems[t].form[j];
-                    if (v >= 0 && v < nNodes && !fixedNode[v]) ++starOff[v + 1];
+            if (!starBuilt) {
+                starOff.assign(nNodes + 1, 0);
+                for (int t = 0; t < nElems; ++t) {
+                    if (isDelEle(t) || isvirtualtet(t) || ishulltet(t)) continue;
+                    for (int j = 0; j < 4; ++j) {
+                        const int v = Elems[t].form[j];
+                        if (v >= 0 && v < nNodes && !fixedNode[v]) ++starOff[v + 1];
+                    }
                 }
-            }
-            for (int v = 0; v < nNodes; ++v) starOff[v + 1] += starOff[v];
-            starTets.resize(starOff[nNodes]);
-            starCur = starOff;
-            for (int t = 0; t < nElems; ++t) {
-                if (isDelEle(t) || isvirtualtet(t) || ishulltet(t)) continue;
-                for (int j = 0; j < 4; ++j) {
-                    const int v = Elems[t].form[j];
-                    if (v >= 0 && v < nNodes && !fixedNode[v]) starTets[starCur[v]++] = t;
+                for (int v = 0; v < nNodes; ++v) starOff[v + 1] += starOff[v];
+                starTets.resize(starOff[nNodes]);
+                starCur = starOff;
+                for (int t = 0; t < nElems; ++t) {
+                    if (isDelEle(t) || isvirtualtet(t) || ishulltet(t)) continue;
+                    for (int j = 0; j < 4; ++j) {
+                        const int v = Elems[t].form[j];
+                        if (v >= 0 && v < nNodes && !fixedNode[v]) starTets[starCur[v]++] = t;
+                    }
                 }
+                starBuilt = true;
             }
+            if (recordBelowList) recordBelowList->clear();
 
             int moved = 0;
             constexpr double kApexHeight = 1.2408064788027995; // sqrt(8 / (3*sqrt(3)))
             constexpr double kReg = 0.32475952641916450533;    // 3*sqrt(3)/16
-            for (int v = 0; v < nNodes; ++v) {
+            const int iterCount = activeList ? static_cast<int>(activeList->size()) : nNodes;
+            for (int iter = 0; iter < iterCount; ++iter) {
+                const int v = activeList ? (*activeList)[iter] : iter;
                 if (fixedNode[v]) continue;
                 const int beg = starOff[v], end = starOff[v + 1];
                 const int deg = end - beg;
@@ -716,35 +751,38 @@ int DT::VolumeSkewnessOptPass(Args& args) {
                     if (better) {
                         Nodes[v].pt[0] = px; Nodes[v].pt[1] = py; Nodes[v].pt[2] = pz;
                         for (int k = 0; k < deg; ++k) Elems[starFaces[k].tet].q = trialQ[k];
+                        oldMinQ = newMinQ;
                         ++moved;
                         break;
                     }
                 }
+                if (recordBelowList && oldMinQ < recordBelowCutoff) recordBelowList->push_back(v);
             }
             return moved;
         };
 
-        // Sweep 1: Fast depth-0 bulk flips (2-3 / 3-2 / 4-4) on tets with Skewness > 0.60
-        // FIRST, so valence-3 flat tets are eliminated before smoothing.
+        // Sweep 1: Fast depth-0 bulk flips (2-3 / 3-2 / 4-4) on tets with Skewness > 0.65
+        // FIRST, so valence-3 flat slivers are eliminated before smoothing.
         const int savedDepth = optflipdeep;
         optflipdeep = 0;
         int bulkFlips = 0;
         const int nElems = static_cast<int>(Elems.size());
         for (int t = 0; t < nElems; ++t) {
             if (isDelEle(t) || isvirtualtet(t) || ishulltet(t)) continue;
-            if (Elems[t].q >= 0.40) continue; // Skewness <= 0.60
+            if (Elems[t].q >= 0.35) continue; // Skewness <= 0.65
             int cur = t;
             if (removebadtet(cur, -1) > 0) ++bulkFlips;
         }
         optflipdeep = savedDepth;
         const auto t1 = getTime_now();
 
-        // Sweep 2: Full cached Ideal-Apex smoothing pass across all interior vertices.
-        const int moved1 = runIdealApexSweep(0.80, 1.0);
+        // Sweep 2: Full cached Ideal-Apex smoothing pass across all interior vertices,
+        // recording stars that still have Skewness > 0.60 (q < 0.40) for targeted polish.
+        const int moved1 = runIdealApexSweep(0.80, 1.0, nullptr, &tailVerts, 0.40);
         const auto t2 = getTime_now();
 
-        // Sweep 3: Quick second pass only on stars that still have Skewness > 0.45 (q < 0.55).
-        const int moved2 = runIdealApexSweep(0.75, 0.55);
+        // Sweep 3: Sparse targeted polish only over recorded tail vertices (reusing CSR table).
+        const int moved2 = runIdealApexSweep(0.75, 0.40, &tailVerts);
         if (infolevel > 0) {
             const auto t3 = getTime_now();
             meshLogger->info("Volume Skewness fast homogenization: flips={}({:.3f}s) smooth1={}({:.3f}s) smooth2={}({:.3f}s) total={:.3f}s",
@@ -758,6 +796,33 @@ int DT::VolumeSkewnessOptPass(Args& args) {
     logRound(0, bestQuality, SkewRoundStats{}, getTime(passStart, getTime_now()));
 
     std::unordered_set<uint64_t> failedLocalSignatures;
+    std::unordered_set<uint64_t> failedTetSignatures;
+    auto tetLocalSignature = [&](int t) -> uint64_t {
+        uint64_t h = 14695981039346656037ULL;
+        auto mix = [&](uint64_t v) { h ^= v; h *= 1099511628211ULL; };
+        std::array<int, 4> k{{Elems[t].form[0], Elems[t].form[1], Elems[t].form[2], Elems[t].form[3]}};
+        std::sort(k.begin(), k.end());
+        std::set<int> verts(k.begin(), k.end());
+        for (int v : k) mix(static_cast<uint64_t>(v + 1));
+        for (int f = 0; f < 4; ++f) {
+            const int nb = getNeig(t, f);
+            if (nb >= 0 && nb < static_cast<int>(Elems.size()) && !isDelEle(nb) &&
+                !isvirtualtet(nb) && !ishulltet(nb)) {
+                for (int nv : Elems[nb].form) verts.insert(nv);
+            }
+        }
+        for (int v : verts) {
+            mix(static_cast<uint64_t>(v + 1));
+            for (int axis = 0; axis < 3; ++axis) {
+                uint64_t bits = 0;
+                const double val = Nodes[v].pt[axis];
+                std::memcpy(&bits, &val, sizeof(bits));
+                mix(bits);
+            }
+        }
+        return h;
+    };
+
     if (args.optloop > 0) {
         runFastGlobalHomogenization();
         bestQuality = measureSkewQuality();
@@ -765,10 +830,14 @@ int DT::VolumeSkewnessOptPass(Args& args) {
     for (int loop = 0; loop < args.optloop && bestQuality.nBad > 0; ++loop) {
         const auto roundStart = getTime_now();
         skewStats = SkewRoundStats{};
+        SkewMeshSnapshot saved;
+        bool hasSnapshot = false;
 
         // Round 0 clears the bulk of bad cells with one global pass followed by fast
         // active-set flips/collapses/smoothing (no repeated full-mesh scans).
         if (loop == 0) {
+            saved.capture(*this, bestQuality);
+            hasSnapshot = true;
             const auto savedPointBudget = topologyInteriorPointBudget;
             topologyInteriorPointBudget = 0;
             TopologicalPass(improve_goal, 0, 1, true);
@@ -777,25 +846,35 @@ int DT::VolumeSkewnessOptPass(Args& args) {
             runActiveBadCleanup(3, 5);
         }
 
-        // Single-tier local combined optimization (maxRings = 2) with skip caches.
+        // Single-tier local combined optimization (maxRings = 2) with cluster + per-tet skip caches.
         const auto clusters = collectBadClusters();
         for (const auto& cluster : clusters) {
             std::vector<int> liveCluster;
-            bool anyBad = false;
+            std::vector<uint64_t> badTetSigs;
+            bool anyFreshBad = false;
             for (int t : cluster) {
                 if (t >= 0 && t < static_cast<int>(Elems.size()) && !isDelEle(t) &&
                     !isvirtualtet(t) && !ishulltet(t)) {
                     liveCluster.push_back(t);
-                    if (exceedsSkewnessLimit(Elems[t].q)) anyBad = true;
+                    if (exceedsSkewnessLimit(Elems[t].q)) {
+                        const uint64_t ts = tetLocalSignature(t);
+                        badTetSigs.push_back(ts);
+                        if (!failedTetSignatures.count(ts)) anyFreshBad = true;
+                    }
                 }
             }
-            if (!anyBad) continue;
+            if (badTetSigs.empty() || !anyFreshBad) continue;
             const uint64_t sig = clusterSignature(liveCluster);
             const uint64_t ssig = shapeSignature(liveCluster);
             if (failedLocalSignatures.count(sig) || failedLocalSignatures.count(ssig)) continue;
+            if (!hasSnapshot) {
+                saved.capture(*this, bestQuality);
+                hasSnapshot = true;
+            }
             if (!optimizeSkewLocalCluster(liveCluster, true, true, 2)) {
                 failedLocalSignatures.insert(sig);
                 failedLocalSignatures.insert(ssig);
+                for (uint64_t ts : badTetSigs) failedTetSignatures.insert(ts);
             }
         }
 
@@ -808,13 +887,23 @@ int DT::VolumeSkewnessOptPass(Args& args) {
         runActiveBadCleanup(2, 1);
         const SkewQuality current = measureSkewQuality();
         const double elapsed = getTime(roundStart, getTime_now());
-        const bool improved = isBetterSkewQuality(bestQuality, current);
-        const bool countDropped = current.nBad < bestQuality.nBad || current.n95 < bestQuality.n95;
+        const bool tailRegressed = (loop >= 1 && current.nExtreme >= bestQuality.nExtreme &&
+            current.n95 > bestQuality.n95 && current.excessEnergy > bestQuality.excessEnergy);
+        const bool improved = !tailRegressed && isBetterSkewQuality(bestQuality, current);
+        const bool extremeDropped = current.nExtreme < bestQuality.nExtreme;
+        const bool n95Dropped = current.n95 < bestQuality.n95;
         const bool worstDropped = current.worst < bestQuality.worst - 1e-3;
+        const size_t badDrop = bestQuality.nBad > current.nBad ? (bestQuality.nBad - current.nBad) : 0;
+        const size_t minUsefulDrop = bestQuality.nBad > 100
+            ? std::max<size_t>(4, bestQuality.nBad / 15)
+            : 1;
+        const bool usefulProgress = extremeDropped || worstDropped || n95Dropped ||
+            (badDrop >= minUsefulDrop && current.n95 <= bestQuality.n95);
         if (improved) bestQuality = current;
+        else if (hasSnapshot) saved.restoreTo(*this, true);
         logRound(loop + 1, bestQuality, skewStats, elapsed);
         if (!improved) break;
-        if (loop >= 1 && !countDropped && !worstDropped) break;
+        if (loop >= 1 && !usefulProgress) break;
     }
     if (bestQuality.nBad && infolevel > 0)
         meshLogger->warn("Volume Skewness target unmet: {} cells above {}", bestQuality.nBad, improve_goal);
@@ -2249,9 +2338,9 @@ int DT::removebadtet(int& iElm, int thread_n) {
 	int p[4] = { Elems[iElm].form[0] ,Elems[iElm].form[1] ,Elems[iElm].form[2] ,Elems[iElm].form[3] };
 	if (thread_n != -1) {
 		for (int j = 0; j < 4; j++) {
-			if (!tryOccupying(Nodes[p[j]].occupying, thread_n)) {
+			if (!tryOccupyNode(p[j], thread_n)) {
 				for (int k = 0; k < j; k++)
-					clearOccupying(Nodes[p[k]].occupying, thread_n);
+					clearOccupyNode(p[k], thread_n);
 				return -1;
 			}
 		}
@@ -2261,7 +2350,7 @@ int DT::removebadtet(int& iElm, int thread_n) {
         DT* mesh; const int* points; int owner;
         ~SeedRelease() {
             if (owner >= 0) for (int j = 0; j < 4; ++j)
-                mesh->clearOccupying(mesh->Nodes[points[j]].occupying, owner);
+                mesh->clearOccupyNode(points[j], owner);
         }
     } seedRelease{this, p, thread_n};
 
@@ -5613,7 +5702,7 @@ int DT::flipEdgWithTrial(int index, int deep, std::unique_ptr<DT>& trial, bool q
 
 			double ldir = lenvec(dir);
 
-			// »Áπ˚¡Ω∏ˆ∑®œÚº∏∫ıµ÷œ˚£¨ÕÀªØŒ™÷ª”√∆‰÷–“ª∏ˆ√Ê∑®œÚµƒ∑¥œÚ°£
+			// Â¶ÇÊûú‰∏§‰∏™Ê≥ïÂêëÂá†‰πéÊäµÊ∂àÔºåÈÄÄÂåñ‰∏∫Âè™Áî®ÂÖ∂‰∏≠‰∏Ä‰∏™Èù¢Ê≥ïÂêëÁöÑÂèçÂêë„ÄÇ
 			if (ldir <= 1e-14) {
 				dir[0] = -n1[0];
 				dir[1] = -n1[1];
@@ -5622,7 +5711,7 @@ int DT::flipEdgWithTrial(int index, int deep, std::unique_ptr<DT>& trial, bool q
 			}
 
 			if (ldir <= 1e-14) {
-				// º´∂À ß∞‹«Èøˆ£∫≤ª“™÷∆‘Ï≤ªø…øÿ ghost µ„°£
+				// ÊûÅÁ´ØÂ§±Ë¥•ÊÉÖÂÜµÔºö‰∏çË¶ÅÂà∂ÈÄ†‰∏çÂèØÊéß ghost ÁÇπ„ÄÇ
 				mesh.V[gp][0] = mid[0];
 				mesh.V[gp][1] = mid[1];
 				mesh.V[gp][2] = mid[2];
@@ -5754,7 +5843,7 @@ int DT::flipEdgWithTrial(int index, int deep, std::unique_ptr<DT>& trial, bool q
 		}
 	};
 
-	// --- ¥¥Ω®¡Ÿ ±”≥…‰±Ì ---
+	// --- ÂàõÂª∫‰∏¥Êó∂Êò†Â∞ÑË°® ---
 	std::unordered_map<Int3, int64_t, Int3Hasher> Tri;
 	std::unordered_map<Int3, int, Int3Hasher> checkTri;
     std::unordered_map<Int3,int,Int3Hasher> outerRegions;
@@ -6119,7 +6208,7 @@ int DT::smoothBndPnt(int iNod) {
 		}
 
 		const int thread_n = omp_get_thread_num();
-		if (!tryOccupying(Nodes[iNod].occupying, thread_n)) {
+		if (!tryOccupyNode(iNod, thread_n)) {
 			return -1;
 		}
 		std::vector<int> vecn;
@@ -6136,14 +6225,14 @@ int DT::smoothBndPnt(int iNod) {
 
 		if (n <= 1) {
 			for (auto it : vecn)
-				clearOccupying(Nodes[it].occupying, thread_n);
+				clearOccupyNode(it, thread_n);
 
 			return 0;
 		}
 
 		if (periNod != -1 && pern <= 1) {
 			for (auto it : vecn)
-				clearOccupying(Nodes[it].occupying, thread_n);
+				clearOccupyNode(it, thread_n);
 
 			return 0;
 		}
@@ -6173,7 +6262,7 @@ int DT::smoothBndPnt(int iNod) {
 
 		if (minq == DBL_MAX) {
 			for (auto it : vecn)
-				clearOccupying(Nodes[it].occupying, thread_n);
+				clearOccupyNode(it, thread_n);
 
 			return 0;
 		}
@@ -6190,9 +6279,9 @@ int DT::smoothBndPnt(int iNod) {
 				iSecond = Elems[iElem].form[m];
 				vecn.push_back(iSecond);
 
-				if (!tryOccupying(Nodes[iSecond].occupying, thread_n)) {
+				if (!tryOccupyNode(iSecond, thread_n)) {
 					for (auto it : vecn)
-						clearOccupying(Nodes[it].occupying, thread_n);
+						clearOccupyNode(it, thread_n);
 					return -1;
 				}
 
@@ -6222,7 +6311,7 @@ if (auto* boundaryEntry = BndEdg.find(iNod, iSecond))
 		// If Error SurEdg FOUND
 		if (seen.size() != 2) {
 			for (auto it : vecn)
-				clearOccupying(Nodes[it].occupying, thread_n);
+				clearOccupyNode(it, thread_n);
 			return 0;
 		}
 
@@ -6232,7 +6321,7 @@ if (auto* boundaryEntry = BndEdg.find(iNod, iSecond))
 		if (!P_in_Line(Nodes[iNod].pt, Nodes[p1].pt, Nodes[p2].pt))
 		{
 			for (auto it : vecn)
-				clearOccupying(Nodes[it].occupying, thread_n);
+				clearOccupyNode(it, thread_n);
 			return 0;
 		}
 
@@ -6271,7 +6360,7 @@ if (auto* boundaryEntry = BndEdg.find(periNod, iSecond))
 
 			if (perSeen.size() != 2) {
 				for (auto it : vecn)
-					clearOccupying(Nodes[it].occupying, thread_n);
+					clearOccupyNode(it, thread_n);
 				return 0;
 			}
 
@@ -6281,7 +6370,7 @@ if (auto* boundaryEntry = BndEdg.find(periNod, iSecond))
 			if (!P_in_Line(Nodes[periNod].pt, Nodes[pp1].pt, Nodes[pp2].pt))
 			{
 				for (auto it : vecn)
-					clearOccupying(Nodes[it].occupying, thread_n);
+					clearOccupyNode(it, thread_n);
 				return 0;
 			}
 		}
@@ -6415,13 +6504,13 @@ if (auto* boundaryEntry = BndEdg.find(periNod, iSecond))
 			}
 
 			for (auto it : vecn)
-				clearOccupying(Nodes[it].occupying, thread_n);
+				clearOccupyNode(it, thread_n);
 
 			return 1;
 		}
 		else {
 			for (auto it : vecn)
-				clearOccupying(Nodes[it].occupying, thread_n);
+				clearOccupyNode(it, thread_n);
 
 			return 0;
 		}
@@ -6450,7 +6539,7 @@ else if (isFacetpnt(iNod)) {
 	}
 
 	const int thread_n = omp_get_thread_num();
-	if (!tryOccupying(Nodes[iNod].occupying, thread_n)) {
+	if (!tryOccupyNode(iNod, thread_n)) {
 		return -1;
 	}
 
@@ -6467,13 +6556,13 @@ else if (isFacetpnt(iNod)) {
 
 	if (n <= 1) {
 		for (auto it : vecn)
-			clearOccupying(Nodes[it].occupying, thread_n);
+			clearOccupyNode(it, thread_n);
 		return 0;
 	}
 
 	if (periNod != -1 && pern <= 1) {
 		for (auto it : vecn)
-			clearOccupying(Nodes[it].occupying, thread_n);
+			clearOccupyNode(it, thread_n);
 		return 0;
 	}
 
@@ -6502,7 +6591,7 @@ else if (isFacetpnt(iNod)) {
 
 	if (minq == DBL_MAX) {
 		for (auto it : vecn)
-			clearOccupying(Nodes[it].occupying, thread_n);
+			clearOccupyNode(it, thread_n);
 		return 0;
 	}
 
@@ -6518,9 +6607,9 @@ else if (isFacetpnt(iNod)) {
 			iSecond = Elems[iElem].form[m];
 			vecn.push_back(iSecond);
 
-			if (!tryOccupying(Nodes[iSecond].occupying, thread_n)) {
+			if (!tryOccupyNode(iSecond, thread_n)) {
 				for (auto it : vecn)
-					clearOccupying(Nodes[it].occupying, thread_n);
+					clearOccupyNode(it, thread_n);
 				return -1;
 			}
 
@@ -6544,7 +6633,7 @@ else if (isFacetpnt(iNod)) {
 	// Avoid division by zero.
 	if (seen.size() == 0) {
 		for (auto it : vecn)
-			clearOccupying(Nodes[it].occupying, thread_n);
+			clearOccupyNode(it, thread_n);
 		return 0;
 	}
 
@@ -6678,13 +6767,13 @@ else if (isFacetpnt(iNod)) {
 		}
 
 		for (auto it : vecn)
-			clearOccupying(Nodes[it].occupying, thread_n);
+			clearOccupyNode(it, thread_n);
 
 		return 1;
 	}
 	else {
 		for (auto it : vecn)
-			clearOccupying(Nodes[it].occupying, thread_n);
+			clearOccupyNode(it, thread_n);
 
 		return 0;
 	}
@@ -6782,7 +6871,7 @@ if (auto* boundaryEntry = BndEdg.find(iNod, iSecond))
 			m2[mm] = AniSol[p2][mm];
 		}
 
-		// ≥ı º∂˛∑÷«¯º‰
+		// ÂàùÂßã‰∫åÂàÜÂå∫Èó¥
 		double left = 0.0, right = 1.0;
 		constexpr double tol = 1e-6;
 		constexpr int max_iter = 30;
@@ -6793,7 +6882,7 @@ if (auto* boundaryEntry = BndEdg.find(iNod, iSecond))
 		for (int iter = 0; iter < max_iter; iter++) {
 			double mid = 0.5 * (left + right);
 
-			// ≤Â÷µµ√µΩ∫Ú—°µ„
+			// ÊèíÂÄºÂæóÂà∞ÂÄôÈÄâÁÇπ
 			for (int i = 0; i < 3; i++)
 				pos[i] = (1 - mid) * A[i] + mid * B[i];
 

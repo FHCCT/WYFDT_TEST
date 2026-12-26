@@ -123,7 +123,7 @@ int DT::dt_init(Mesh &mesh, Args &args)
 	meshLogger->set_level(infolevel == 0 ? spdlog::level::err : infolevel == 1 ? spdlog::level::info
 																			   : spdlog::level::debug);
 	if (infolevel > 0)
-		meshLogger->info("Version 2026.12.26");
+		meshLogger->info("Version 2026.12.27");
 	MeshStageLog initLog(*this, "Initialize");
 	if (infolevel > 0)
 		meshLogger->info("Input mesh: points={} segments={} triangles={} tets={}",
@@ -302,45 +302,73 @@ int DT::BndPntInst(Mesh &mesh, Args &args)
 				meshLogger->debug("It is a 2D model.");
 			return 0;
 		}
+	}
 
-		if (i > 3)
-		{ // Swap i to index 3.
-			std::swap(order[i], order[3]);
-		}
+	// Build the 2x enclosing box FIRST (at exact node IDs ghost+1 .. ghost+8)
+	// so every real boundary point is strictly inside the box and avoids huge
+	// late convex-hull cavities during AddBox.
+	addBoxFlag = true;
+	double minX[3], maxX[3];
+	for (int axis = 0; axis < 3; ++axis)
+	{
+		const double c = 0.5 * (minW[axis] + maxW[axis]);
+		const double hx = 0.5 * (maxW[axis] - minW[axis]) * 2.0;
+		minX[axis] = c - hx;
+		maxX[axis] = c + hx;
+	}
+	const double boxCoords[8][3] = {
+		{minX[0], minX[1], minX[2]},
+		{maxX[0], minX[1], minX[2]},
+		{maxX[0], maxX[1], minX[2]},
+		{minX[0], maxX[1], minX[2]},
+		{minX[0], minX[1], maxX[2]},
+		{maxX[0], minX[1], maxX[2]},
+		{maxX[0], maxX[1], maxX[2]},
+		{minX[0], maxX[1], maxX[2]}};
+	int boxNodes[8];
+	for (int k = 0; k < 8; ++k)
+	{
+		boxNodes[k] = addNode(boxCoords[k][0], boxCoords[k][1], boxCoords[k][2], 0);
+		setbndpnt(boxNodes[k]);
+	}
 
-		//   right-hand rule.
-		if (ori > 0.0)
-		{ // Swap the first two vertices.
-			std::swap(order[0], order[1]);
-		}
-		// Create first tet.
-		int t_first = addElem(order[0], order[1], order[2], order[3]);
-
-		// Create four hull tet.
-		int t_0 = addElem(order[1], order[2], order[3], ghost);
-		int t_1 = addElem(order[2], order[0], order[3], ghost);
-		int t_2 = addElem(order[0], order[1], order[3], ghost);
-		int t_3 = addElem(order[0], order[2], order[1], ghost);
-
-		// connect first tet with four hull
+	// Seed the triangulation with 4 non-coplanar box corners + 4 hull tets.
+	int bSeed[4] = {boxNodes[0], boxNodes[1], boxNodes[3], boxNodes[4]};
+	if (dt::GEOM_FUNC::orient3d(Nodes[bSeed[0]].pt, Nodes[bSeed[1]].pt, Nodes[bSeed[2]].pt, Nodes[bSeed[3]].pt) > 0.0)
+		std::swap(bSeed[0], bSeed[1]);
+	{
+		const int t_first = addElem(bSeed[0], bSeed[1], bSeed[2], bSeed[3]);
+		const int t_0 = addElem(bSeed[1], bSeed[2], bSeed[3], ghost);
+		const int t_1 = addElem(bSeed[2], bSeed[0], bSeed[3], ghost);
+		const int t_2 = addElem(bSeed[0], bSeed[1], bSeed[3], ghost);
+		const int t_3 = addElem(bSeed[0], bSeed[2], bSeed[1], ghost);
 		bond(t_first, 0, t_0, 3);
 		bond(t_first, 1, t_1, 3);
 		bond(t_first, 2, t_2, 3);
 		bond(t_first, 3, t_3, 3);
-
-		// connect four hull
 		bond(t_3, 0, t_0, 2);
 		bond(t_3, 2, t_1, 2);
 		bond(t_3, 1, t_2, 2);
 		bond(t_0, 0, t_1, 1);
 		bond(t_1, 0, t_2, 1);
 		bond(t_2, 0, t_0, 1);
+		for (int j = 0; j < 4; ++j) Nodes[bSeed[j]].tet = t_first;
 	}
 
-	// Keep insertion order and recovery seeds independent of the thread count.
-	insertDelaunayPointsSerial(*this, order);
+	std::vector<int> fullOrder;
+	fullOrder.reserve(8 + order.size());
+	fullOrder.push_back(bSeed[0]);
+	fullOrder.push_back(bSeed[1]);
+	fullOrder.push_back(bSeed[2]);
+	fullOrder.push_back(bSeed[3]);
+	fullOrder.push_back(boxNodes[2]);
+	fullOrder.push_back(boxNodes[5]);
+	fullOrder.push_back(boxNodes[6]);
+	fullOrder.push_back(boxNodes[7]);
+	fullOrder.insert(fullOrder.end(), order.begin(), order.end());
 
-	AddBox(2.0);
+	// Pure serial Delaunay insertion inside the pre-built enclosing box.
+	insertDelaunayPointsSerial(*this, fullOrder, minX, maxX);
 	return 1;
 }
 
@@ -1301,14 +1329,10 @@ int DT::MeshRefine(Args &args)
 	if (infolevel > 0)
 		meshLogger->debug("Before mesh refine have tet: {}", (int)Elems.size());
 
-	if (/*num_threads > 1*/ 0)
+	// Pure serial refinement path (parallel refinement disabled by design).
+	// if (num_threads > 1) { refineBWParallel(*this, args); }
 	{
-		refineBWParallel(*this, args);
-	}
-	else
-	{
-		// Every refinement candidate is a barycenter of an existing tet, so all
-		// queries stay inside the bounding box of the current live vertices.
+		// Every refinement candidate stays inside the bounding box of the live vertices.
 		double boxMin[3] = {DBL_MAX, DBL_MAX, DBL_MAX};
 		double boxMax[3] = {-DBL_MAX, -DBL_MAX, -DBL_MAX};
 		for (int n = 0; n < static_cast<int>(Nodes.size()); ++n)
@@ -1340,26 +1364,8 @@ int DT::MeshRefine(Args &args)
 			}
 		}
 
-		BWPlan refinePlan;
-		size_t tetCap = std::max<size_t>(Elems.size() * 2, 1024);
-		size_t nodeCap = std::max<size_t>(Nodes.size() * 2, 1024);
-		refinePlan.tetInfo.index(tetCap);
-		refinePlan.nodeInfo.index(nodeCap);
-		std::vector<int> refineSlots;
-
-		BWRequest request;
-		request.info = 2;
-		request.initShell = initBWshell;
-		request.acceptance = bwAcceptance;
-		request.trackAccess = false;
-		request.collectLockNodes = false;
-		request.boundaryNodes = &boundaryNodes;
-		request.seeds.resize(1);
-
-		int loop = 0;
-		std::vector<uint8_t> rejected(Elems.size(), 0);
 		const bool anisotropic = !AniSol.empty();
-		const bool useOffCenter = (args.optlevel == 99 && !anisotropic && !args.sizingFunc && growsize >= 1.0);
+		const bool useFastSerialBatch = (!anisotropic && !args.sizingFunc && growsize >= 1.0);
 
 		auto isBndTriFast = [&](int a, int b, int c) {
 			if (static_cast<size_t>(a) >= boundaryNodes.size() || !boundaryNodes[a] ||
@@ -1369,330 +1375,1043 @@ int DT::MeshRefine(Args &args)
 			return isBndTri(a, b, c);
 		};
 
-		// Evaluate spacing at an arbitrary point located inside `locTet` using
-		// barycentric interpolation of the growsize-bounded vertex sizes.
-		auto evalPointSizeInTet = [&](int locTet, const double pt[3], double &outSpace) -> bool {
-			const int *v = Elems[locTet].form;
-			double d[4];
-			double w[4] = {0.25, 0.25, 0.25, 0.25};
-			double wsum = 0.0;
-			for (int f = 0; f < 4; ++f)
-			{
-				int ia, ib, ic, id;
-				DNC(f, ia, ib, ic, id);
-				const double o = dt::GEOM_FUNC::orient3d(
-					Nodes[v[ib]].pt, Nodes[v[ic]].pt, Nodes[v[id]].pt, const_cast<double *>(pt));
-				w[f] = o > 0.0 ? o : 0.0;
-				wsum += w[f];
-			}
-			if (wsum > 0.0)
-			{
-				const double inv = 1.0 / wsum;
-				for (int f = 0; f < 4; ++f)
-					w[f] *= inv;
-			}
-			else
-			{
-				for (int f = 0; f < 4; ++f)
-					w[f] = 0.25;
-			}
-			outSpace = 0.0;
-			for (int j = 0; j < 4; ++j)
-			{
-				Node &node = Nodes[v[j]];
-				d[j] = distance(const_cast<double *>(pt), node.pt);
-				const double h = node.space;
-				outSpace += w[j] * (h + (growsize - 1.0) * std::min(d[j], h));
-			}
-			if (maxEdge > 0)
-				outSpace = std::min(maxEdge, outSpace);
-			if (minEdge > 0)
-				outSpace = std::max(minEdge, outSpace);
-			for (int j = 0; j < 4; ++j)
-			{
-				if (d[j] < args.size * outSpace && d[j] < args.size * Nodes[v[j]].space)
-					return false;
-			}
-			return true;
-		};
+		if (useFastSerialBatch)
+		{
+			static constexpr int kDncVerts[4][3] = {{1, 2, 3}, {3, 2, 0}, {0, 1, 3}, {2, 1, 0}};
+			static constexpr int32_t kBndMask = 0xF;
+			static constexpr int32_t kCavIdxShift = 4;
+			static constexpr int32_t kCavIdxMask = 0x7FFFFF; // 23 bits -> up to 8.38M tets per cavity
+			static constexpr int32_t kCavBit = 1 << 29;
+			static constexpr int32_t kTestedBit = 1 << 30;
 
-		// Walk from `startTet` toward `pt` without ever crossing a boundary triangle or changing region.
-		auto locateSafeInDomain = [&](int startTet, const double pt[3]) -> int {
-			int cur = startTet;
-			int prev = -1;
-			const int targetGeo = Elems[startTet].geo;
-			for (int step = 0; step < 16; ++step)
+			// Encode constrained boundary faces directly into Elem::info bits 0..3 once.
+			const int initElemCount = static_cast<int>(Elems.size());
+			std::vector<int> activeTets;
+			activeTets.reserve(initElemCount);
+			for (int t = 0; t < initElemCount; ++t)
 			{
-				int nextFace = -1;
-				double mostNeg = 0.0;
-				for (int f = 0; f < 4; ++f)
-				{
-					const int nb = getNeig(cur, f);
-					if (nb == prev)
-						continue;
-					int ia, ib, ic, id;
-					DNC(f, ia, ib, ic, id);
-					const int b = Elems[cur].form[ib], c = Elems[cur].form[ic], d = Elems[cur].form[id];
-					const double ori = dt::GEOM_FUNC::orient3d(
-						Nodes[b].pt, Nodes[c].pt, Nodes[d].pt, const_cast<double *>(pt));
-					if (ori < mostNeg)
-					{
-						mostNeg = ori;
-						nextFace = f;
-					}
-				}
-				if (nextFace == -1)
-					return cur;
-				int ia, ib, ic, id;
-				DNC(nextFace, ia, ib, ic, id);
-				if (isBndTriFast(Elems[cur].form[ib], Elems[cur].form[ic], Elems[cur].form[id]))
-					return -1;
-				const int nb = getNeig(cur, nextFace);
-				if (nb < 0 || nb >= static_cast<int>(Elems.size()) || isDelEle(nb) ||
-					isvirtualtet(nb) || ishulltet(nb) || Elems[nb].geo != targetGeo)
-					return -1;
-				prev = cur;
-				cur = nb;
-			}
-			return -1;
-		};
-
-		// Ungor-style 3D circumcenter / off-center candidate above the smallest-circumradius face.
-		auto buildOffCenterCandidate = [&](int tet, double outPt[3], double &outSpace, int &outSeed) -> bool {
-			const int *v = Elems[tet].form;
-			const double *p[4] = {Nodes[v[0]].pt, Nodes[v[1]].pt, Nodes[v[2]].pt, Nodes[v[3]].pt};
-			double minH = std::min({Nodes[v[0]].space, Nodes[v[1]].space, Nodes[v[2]].space, Nodes[v[3]].space});
-			auto sub = [](const double *a, const double *b, double r[3]) {
-				r[0] = a[0] - b[0]; r[1] = a[1] - b[1]; r[2] = a[2] - b[2];
-			};
-			auto dot3 = [](const double a[3], const double b[3]) {
-				return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-			};
-			auto cross3 = [](const double a[3], const double b[3], double r[3]) {
-				r[0] = a[1] * b[2] - a[2] * b[1];
-				r[1] = a[2] * b[0] - a[0] * b[2];
-				r[2] = a[0] * b[1] - a[1] * b[0];
-			};
-			double ab[3], ac[3], ad[3], bc[3], bd[3], cd[3];
-			sub(p[1], p[0], ab); sub(p[2], p[0], ac); sub(p[3], p[0], ad);
-			sub(p[2], p[1], bc); sub(p[3], p[1], bd); sub(p[3], p[2], cd);
-			const double ab2 = dot3(ab, ab), ac2 = dot3(ac, ac), ad2 = dot3(ad, ad);
-			const double maxE2 = std::max({ab2, ac2, ad2, dot3(bc, bc), dot3(bd, bd), dot3(cd, cd)});
-			const double minThresh = args.size * minH;
-			// Quick rejection: if max edge is well below spacing, no point inside/near tet can pass.
-			if (maxE2 < 0.64 * minThresh * minThresh)
-				return false;
-
-			double cx[3], cy[3], cz[3];
-			cross3(ab, ac, cx); // ab x ac
-			cross3(ad, ab, cy); // ad x ab
-			cross3(ac, ad, cz); // ac x ad
-			const double v6 = dot3(ab, cz); // ab . (ac x ad)
-			if (!(std::fabs(v6) > 1e-18 * maxE2 * std::sqrt(maxE2)))
-				return false;
-
-			const double inv2v = 0.5 / v6;
-			double cc[3];
-			for (int k = 0; k < 3; ++k)
-				cc[k] = p[0][k] + (ad2 * cx[k] + ac2 * cy[k] + ab2 * cz[k]) * inv2v;
-
-			// Find the face with smallest circumradius (well-shaped front face).
-			int bestF = -1;
-			double bestRF2 = DBL_MAX;
-			double bestCF[3] = {0, 0, 0}, bestN[3] = {0, 0, 0};
-			bool bestObtuse = false;
-			double bestHF = 0.0;
-			for (int f = 0; f < 4; ++f)
-			{
-				int ia, ib, ic, id;
-				DNC(f, ia, ib, ic, id);
-				const double *pu = p[ib], *pv = p[ic], *pw = p[id], *po = p[ia];
-				double eu[3], ev[3], ew[3], nf[3];
-				sub(pv, pu, eu); sub(pw, pu, ev); sub(pw, pv, ew);
-				cross3(eu, ev, nf);
-				const double nf2 = dot3(nf, nf);
-				if (!(nf2 > 1e-24 * maxE2 * maxE2))
+				if (isDelEle(t) || isvirtualtet(t) || ishulltet(t))
 					continue;
-				const double eu2 = dot3(eu, eu), ev2 = dot3(ev, ev);
-				double t1[3], t2[3], cfRel[3];
-				cross3(nf, eu, t1);
-				cross3(ev, nf, t2);
-				const double inv2nf = 0.5 / nf2;
-				for (int k = 0; k < 3; ++k)
-					cfRel[k] = (ev2 * t1[k] + eu2 * t2[k]) * inv2nf;
-				const double rF2 = dot3(cfRel, cfRel);
-				if (rF2 < bestRF2)
+				int32_t mask = 0;
+				const int *fm = Elems[t].form;
+				for (int f = 0; f < 4; ++f)
 				{
-					bestRF2 = rF2;
-					bestF = f;
-					for (int k = 0; k < 3; ++k)
-						bestCF[k] = pu[k] + cfRel[k];
-					const double invNf = 1.0 / std::sqrt(nf2);
-					double toOpp[3];
-					sub(po, pu, toOpp);
-					const double sgn = dot3(nf, toOpp) >= 0.0 ? invNf : -invNf;
-					for (int k = 0; k < 3; ++k)
-						bestN[k] = nf[k] * sgn;
-					bestObtuse = (dot3(eu, ev) <= 0.0 || dot3(eu, ew) >= 0.0 || dot3(ev, ew) <= 0.0);
-					bestHF = (Nodes[v[ib]].space + Nodes[v[ic]].space + Nodes[v[id]].space) / 3.0;
+					if (isBndTriFast(fm[kDncVerts[f][0]], fm[kDncVerts[f][1]], fm[kDncVerts[f][2]]))
+						mask |= (1 << f);
 				}
+				Elems[t].info = mask;
+				activeTets.push_back(t);
 			}
-			if (bestF < 0 || !std::isfinite(bestRF2))
-				return false;
 
-			double cMinusCF[3];
-			sub(cc, bestCF, cMinusCF);
-			const double dC = dot3(cMinusCF, bestN);
-			if (!(dC > 0.0) || !std::isfinite(dC))
-				return false;
-
-			const double rF = std::sqrt(bestRF2);
-			double hTarget = bestHF * growsize;
-			if (maxEdge > 0) hTarget = std::min(maxEdge, hTarget);
-			if (minEdge > 0) hTarget = std::max(minEdge, hTarget);
-			const double L_off = std::max(1.7320508075688772 * rF, 1.02 * args.size * hTarget);
-			const double t_off = std::sqrt(std::max(0.0, L_off * L_off - bestRF2));
-
-			double cand[3];
-			if (!bestObtuse && dC <= t_off)
+			// Move free tet slots into a cache-friendly LIFO stack for the duration of refinement.
+			std::vector<int> freeElems;
+			freeElems.reserve(Evacancy.size() + 256);
+			while (!Evacancy.empty())
 			{
-				cand[0] = cc[0]; cand[1] = cc[1]; cand[2] = cc[2];
+				freeElems.push_back(Evacancy.front());
+				Evacancy.pop();
 			}
-			else
+
+			// 30-bit Morton key helper for cache-coherent batch ordering.
+			double invBox[3];
+			for (int axis = 0; axis < 3; ++axis)
 			{
-				double basePt[3];
-				if (!bestObtuse)
+				const double span = boxMax[axis] - boxMin[axis];
+				invBox[axis] = span > 0.0 ? 1023.0 / span : 0.0;
+			}
+			auto spreadBits = [](uint32_t v) -> uint32_t {
+				v = (v | (v << 16)) & 0x030000ffu;
+				v = (v | (v << 8)) & 0x0300f00fu;
+				v = (v | (v << 4)) & 0x030c30c3u;
+				return (v | (v << 2)) & 0x09249249u;
+			};
+			auto mortonKey = [&](const double pt[3]) -> uint32_t {
+				uint32_t k = 0;
+				for (int axis = 0; axis < 3; ++axis)
 				{
-					basePt[0] = bestCF[0]; basePt[1] = bestCF[1]; basePt[2] = bestCF[2];
+					const double s = (pt[axis] - boxMin[axis]) * invBox[axis];
+					const uint32_t c = static_cast<uint32_t>(std::max(0.0, std::min(1023.0, s)));
+					k |= spreadBits(c) << axis;
+				}
+				return k;
+			};
+
+			// Evaluate unified Lipschitz spacing at `pt` inside `locTet`.
+			const double sizeScale = args.size;
+			const double sizeScale2 = sizeScale * sizeScale;
+			const double minEdge2 = (minEdge > 0.0) ? (minEdge * minEdge) : -1.0;
+
+			auto evalPointSizeInTet = [&](int locTet, const double pt[3], double &outSpace) -> bool {
+				const int *v = Elems[locTet].form;
+				double d2[4];
+				double w[4] = {0.25, 0.25, 0.25, 0.25};
+				double wsum = 0.0;
+				for (int f = 0; f < 4; ++f)
+				{
+					const double o = dt::GEOM_FUNC::orient3d(
+						Nodes[v[kDncVerts[f][0]]].pt, Nodes[v[kDncVerts[f][1]]].pt,
+						Nodes[v[kDncVerts[f][2]]].pt, const_cast<double *>(pt));
+					w[f] = o > 0.0 ? o : 0.0;
+					wsum += w[f];
+				}
+				if (wsum > 0.0)
+				{
+					const double inv = 1.0 / wsum;
+					for (int f = 0; f < 4; ++f)
+						w[f] *= inv;
 				}
 				else
 				{
-					int ia, ib, ic, id;
-					DNC(bestF, ia, ib, ic, id);
-					for (int k = 0; k < 3; ++k)
-						basePt[k] = (p[ib][k] + p[ic][k] + p[id][k]) / 3.0;
+					for (int f = 0; f < 4; ++f)
+						w[f] = 0.25;
 				}
-				const double hStep = bestObtuse ? std::min(t_off, 0.82 * hTarget) : t_off;
-				for (int k = 0; k < 3; ++k)
-					cand[k] = basePt[k] + hStep * bestN[k];
-			}
-			if (!std::isfinite(cand[0]) || !std::isfinite(cand[1]) || !std::isfinite(cand[2]))
-				return false;
-
-			const int locTet = locateSafeInDomain(tet, cand);
-			if (locTet < 0)
-				return false;
-			if (!evalPointSizeInTet(locTet, cand, outSpace))
-				return false;
-			outPt[0] = cand[0]; outPt[1] = cand[1]; outPt[2] = cand[2];
-			outSeed = locTet;
-			return true;
-		};
-
-		while (1)
-		{
-			int success = 0;
-			int n = static_cast<int>(Elems.size());
-			for (int i = 0; i < n; i++)
-			{
-				if (rejected[i] || isDelEle(i) || isvirtualtet(i) || ishulltet(i))
-					continue;
-				int seedTet = i;
-				bool usedOffCenter = false;
-				if (useOffCenter)
+				outSpace = 0.0;
+				double lipCap = DBL_MAX;
+				constexpr double kTetLipSlope = 0.8164965809277260; // sqrt(2/3)
+				for (int j = 0; j < 4; ++j)
 				{
-					if (buildOffCenterCandidate(i, request.point.data(), request.space, seedTet))
+					const Node &node = Nodes[v[j]];
+					const double dx = pt[0] - node.pt[0], dy = pt[1] - node.pt[1], dz = pt[2] - node.pt[2];
+					d2[j] = dx * dx + dy * dy + dz * dz;
+					const double dj = std::sqrt(d2[j]);
+					const double h = node.space;
+					outSpace += w[j] * (h + (growsize - 1.0) * std::min(dj, h));
+					lipCap = std::min(lipCap, h + kTetLipSlope * dj);
+				}
+				outSpace = std::min(outSpace, lipCap);
+				if (maxEdge > 0)
+					outSpace = std::min(maxEdge, outSpace);
+				if (minEdge > 0)
+					outSpace = std::max(minEdge, outSpace);
+				const double s2Out = sizeScale2 * outSpace * outSpace;
+				for (int j = 0; j < 4; ++j)
+				{
+					if (minEdge2 > 0.0 && d2[j] < minEdge2)
+						return false;
+					const double hj = Nodes[v[j]].space;
+					if (d2[j] < s2Out && d2[j] < sizeScale2 * hj * hj)
+						return false;
+				}
+				return true;
+			};
+
+			// Fast 1-bit constrained walk from `startTet` toward `pt`.
+			// Returns located tet (and optional coplanar neighbor in `coFaceTet`), or -1.
+			auto walkInDomain = [&](int startTet, const double pt[3], int targetGeo, int maxSteps, int &coFaceTet) -> int {
+				coFaceTet = -1;
+				int cur = startTet;
+				int prev = -1;
+				for (int step = 0; step < maxSteps; ++step)
+				{
+					if (cur < 0 || cur >= static_cast<int>(Elems.size()) || Elems[cur].info < 0 ||
+						Elems[cur].geo != targetGeo || ishulltet(cur))
+						return -1;
+					int nextFace = -1;
+					double mostNeg = 0.0;
+					int zeroFace = -1;
+					int zeroCount = 0;
+					bool blockedByBnd = false;
+					const int *fm = Elems[cur].form;
+					const int32_t bndBits = Elems[cur].info & kBndMask;
+					for (int f = 0; f < 4; ++f)
 					{
-						usedOffCenter = true;
+						if (getNeig(cur, f) == prev)
+							continue;
+						const double ori = dt::GEOM_FUNC::orient3d(
+							Nodes[fm[kDncVerts[f][0]]].pt, Nodes[fm[kDncVerts[f][1]]].pt,
+							Nodes[fm[kDncVerts[f][2]]].pt, const_cast<double *>(pt));
+						if (ori < 0.0)
+						{
+							if (bndBits & (1 << f))
+							{
+								blockedByBnd = true;
+							}
+							else if (ori < mostNeg)
+							{
+								mostNeg = ori;
+								nextFace = f;
+							}
+						}
+						else if (ori == 0.0)
+						{
+							zeroFace = f;
+							++zeroCount;
+						}
 					}
-					else if (!refineCandidateSize(i, args.size, request.point.data(), request.space))
+					if (nextFace == -1)
+					{
+						if (blockedByBnd)
+							return -1; // all separating faces are constrained boundaries
+						if (zeroCount == 0)
+							return cur;
+						if (zeroCount > 1)
+							return -1; // on edge/vertex
+						if (bndBits & (1 << zeroFace))
+							return -1; // on constrained boundary face
+						const int nb = getNeig(cur, zeroFace);
+						if (nb < 0 || Elems[nb].info < 0 || Elems[nb].geo != targetGeo || ishulltet(nb))
+							return -1;
+						coFaceTet = nb;
+						return cur;
+					}
+					prev = cur;
+					cur = getNeig(cur, nextFace);
+				}
+				return -1;
+			};
+
+			// Build Off-Center or barycenter candidate for `tet`.
+			// Returns 1 if Off-Center, 2 if barycenter fallback, 0 if satisfied.
+			auto buildCandidate = [&](int tet, double outPt[3], double &outSpace, int &outLocTet, int &outCoFaceTet) -> int {
+				outCoFaceTet = -1;
+				const int *v = Elems[tet].form;
+				const double *p[4] = {Nodes[v[0]].pt, Nodes[v[1]].pt, Nodes[v[2]].pt, Nodes[v[3]].pt};
+				const double minH = std::min({Nodes[v[0]].space, Nodes[v[1]].space, Nodes[v[2]].space, Nodes[v[3]].space});
+				auto sub = [](const double *a, const double *b, double r[3]) {
+					r[0] = a[0] - b[0]; r[1] = a[1] - b[1]; r[2] = a[2] - b[2];
+				};
+				auto dot3 = [](const double a[3], const double b[3]) {
+					return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+				};
+				auto cross3 = [](const double a[3], const double b[3], double r[3]) {
+					r[0] = a[1] * b[2] - a[2] * b[1];
+					r[1] = a[2] * b[0] - a[0] * b[2];
+					r[2] = a[0] * b[1] - a[1] * b[0];
+				};
+				double ab[3], ac[3], ad[3], bc[3], bd[3], cd[3];
+				sub(p[1], p[0], ab); sub(p[2], p[0], ac); sub(p[3], p[0], ad);
+				sub(p[2], p[1], bc); sub(p[3], p[1], bd); sub(p[3], p[2], cd);
+				const double ab2 = dot3(ab, ab), ac2 = dot3(ac, ac), ad2 = dot3(ad, ad);
+				const double maxE2 = std::max({ab2, ac2, ad2, dot3(bc, bc), dot3(bd, bd), dot3(cd, cd)});
+				const double minThresh = sizeScale * minH;
+				// If max edge is short enough, neither off-center nor barycenter can ever pass spacing.
+				if (maxE2 < 0.64 * minThresh * minThresh)
+					return 0;
+
+				double cx[3], cy[3], cz[3];
+				cross3(ab, ac, cx);
+				cross3(ad, ab, cy);
+				cross3(ac, ad, cz);
+				const double v6 = dot3(ab, cz);
+				if (std::fabs(v6) > 1e-18 * maxE2 * std::sqrt(maxE2))
+				{
+					const double inv2v = 0.5 / v6;
+					double cc[3];
+					for (int k = 0; k < 3; ++k)
+						cc[k] = p[0][k] + (ad2 * cx[k] + ac2 * cy[k] + ab2 * cz[k]) * inv2v;
+
+					int bestF = -1;
+					double bestRF2 = DBL_MAX;
+					double bestCF[3] = {0, 0, 0}, bestN[3] = {0, 0, 0};
+					bool bestObtuse = false;
+					double bestHF = 0.0;
+					for (int f = 0; f < 4; ++f)
+					{
+						const int ib = kDncVerts[f][0], ic = kDncVerts[f][1], id = kDncVerts[f][2];
+						const double *pu = p[ib], *pv = p[ic], *pw = p[id], *po = p[f];
+						double eu[3], ev[3], ew[3], nf[3];
+						sub(pv, pu, eu); sub(pw, pu, ev); sub(pw, pv, ew);
+						cross3(eu, ev, nf);
+						const double nf2 = dot3(nf, nf);
+						if (!(nf2 > 1e-24 * maxE2 * maxE2))
+							continue;
+						const double eu2 = dot3(eu, eu), ev2 = dot3(ev, ev);
+						double t1[3], t2[3], cfRel[3];
+						cross3(nf, eu, t1);
+						cross3(ev, nf, t2);
+						const double inv2nf = 0.5 / nf2;
+						for (int k = 0; k < 3; ++k)
+							cfRel[k] = (ev2 * t1[k] + eu2 * t2[k]) * inv2nf;
+						const double rF2 = dot3(cfRel, cfRel);
+						if (rF2 < bestRF2)
+						{
+							bestRF2 = rF2;
+							bestF = f;
+							for (int k = 0; k < 3; ++k)
+								bestCF[k] = pu[k] + cfRel[k];
+							const double invNf = 1.0 / std::sqrt(nf2);
+							double toOpp[3];
+							sub(po, pu, toOpp);
+							const double sgn = dot3(nf, toOpp) >= 0.0 ? invNf : -invNf;
+							for (int k = 0; k < 3; ++k)
+								bestN[k] = nf[k] * sgn;
+							bestObtuse = (dot3(eu, ev) <= 0.0 || dot3(eu, ew) >= 0.0 || dot3(ev, ew) <= 0.0);
+							bestHF = (Nodes[v[ib]].space + Nodes[v[ic]].space + Nodes[v[id]].space) * (1.0 / 3.0);
+						}
+					}
+					if (bestF >= 0 && std::isfinite(bestRF2))
+					{
+						double cMinusCF[3];
+						sub(cc, bestCF, cMinusCF);
+						const double dC = dot3(cMinusCF, bestN);
+						if (dC > 0.0 && std::isfinite(dC))
+						{
+							const double rF = std::sqrt(bestRF2);
+							double hTarget = bestHF * growsize;
+							if (maxEdge > 0) hTarget = std::min(maxEdge, hTarget);
+							if (minEdge > 0) hTarget = std::max(minEdge, hTarget);
+							const double L_off = std::max(1.7320508075688772 * rF, 1.02 * sizeScale * hTarget);
+							const double t_off = std::sqrt(std::max(0.0, L_off * L_off - bestRF2));
+
+							double cand[3];
+							if (!bestObtuse && dC <= t_off)
+							{
+								cand[0] = cc[0]; cand[1] = cc[1]; cand[2] = cc[2];
+							}
+							else
+							{
+								double basePt[3];
+								if (!bestObtuse)
+								{
+									basePt[0] = bestCF[0]; basePt[1] = bestCF[1]; basePt[2] = bestCF[2];
+								}
+								else
+								{
+									const int ib = kDncVerts[bestF][0], ic = kDncVerts[bestF][1], id = kDncVerts[bestF][2];
+									for (int k = 0; k < 3; ++k)
+										basePt[k] = (p[ib][k] + p[ic][k] + p[id][k]) * (1.0 / 3.0);
+								}
+								const double hStep = bestObtuse ? std::min(t_off, 0.82 * hTarget) : t_off;
+								for (int k = 0; k < 3; ++k)
+									cand[k] = basePt[k] + hStep * bestN[k];
+							}
+							if (std::isfinite(cand[0]) && std::isfinite(cand[1]) && std::isfinite(cand[2]))
+							{
+								int coFace = -1;
+								const int locTet = walkInDomain(tet, cand, Elems[tet].geo, 16, coFace);
+								double sp = 0.0;
+								if (locTet >= 0 && evalPointSizeInTet(locTet, cand, sp))
+								{
+									outPt[0] = cand[0]; outPt[1] = cand[1]; outPt[2] = cand[2];
+									outSpace = sp;
+									outLocTet = locTet;
+									outCoFaceTet = coFace;
+									return 1;
+								}
+							}
+						}
+					}
+				}
+
+				// Fallback to barycenter of `tet`.
+				if (refineCandidateSize(tet, sizeScale, outPt, outSpace))
+				{
+					outLocTet = tet;
+					outCoFaceTet = -1;
+					return 2;
+				}
+				return 0;
+			};
+
+			// In-place serial constrained Bowyer-Watson scratch storage (L1-resident).
+			struct FastFace {
+				int v[3];
+				int outside;
+				int outsideFace;
+				int geo;
+				uint8_t constrained;
+				int adj[3];
+				int adjFace[3];
+			};
+			std::vector<int> touchedTets;
+			std::vector<int> cavity;
+			std::vector<uint8_t> cavBndMask;
+			std::vector<FastFace> faces;
+			std::vector<int> slots;
+			std::vector<uint8_t> adjQueued;
+			std::vector<int> adjQueue;
+			std::vector<uint32_t> nodeStamp(Nodes.size() * 2 + 1024, 0);
+			uint32_t stampEpoch = 1;
+			std::vector<uint8_t> localVertId(Nodes.size() * 2 + 1024, 0);
+			std::vector<uint32_t> localVertStamp(Nodes.size() * 2 + 1024, 0);
+			uint32_t localVertEpoch = 1;
+			std::array<uint32_t, 1024> denseEdges{};
+			uint32_t denseEdgeEpoch = 1;
+			std::vector<std::array<uint8_t, 3>> denseVerts;
+			BWEdgeTable fallbackEdges;
+
+			touchedTets.reserve(256);
+			cavity.reserve(128);
+			cavBndMask.reserve(128);
+			faces.reserve(128);
+			slots.reserve(128);
+
+			auto clearTouched = [&]() {
+				for (int t : touchedTets)
+					Elems[t].info &= kBndMask;
+				touchedTets.clear();
+			};
+
+			auto insertInPlaceBW = [&](int seedTet, int coFaceTet, const double pt[3], double space,
+									   std::vector<int> &newElemsOut, int &lastNewTet) -> bool {
+				if (Nodes.size() + 4 >= nodeStamp.size())
+				{
+					const size_t ns = std::max(Nodes.size() * 2, nodeStamp.size() * 2);
+					nodeStamp.resize(ns, 0);
+					localVertId.resize(ns, 0);
+					localVertStamp.resize(ns, 0);
+				}
+				if (++stampEpoch == 0)
+				{
+					std::fill(nodeStamp.begin(), nodeStamp.end(), 0);
+					stampEpoch = 1;
+				}
+
+				touchedTets.clear();
+				cavity.clear();
+				cavBndMask.clear();
+
+				auto enqueueCav = [&](int t) {
+					int32_t &inf = Elems[t].info;
+					if (inf & kCavBit)
+						return;
+					if (!(inf & kTestedBit))
+						touchedTets.push_back(t);
+					inf = (inf & kBndMask) | kTestedBit | kCavBit | (static_cast<int32_t>(cavity.size()) << kCavIdxShift);
+					cavity.push_back(t);
+					cavBndMask.push_back(0);
+				};
+
+				enqueueCav(seedTet);
+				if (coFaceTet >= 0)
+					enqueueCav(coFaceTet);
+
+				const double s2Space = sizeScale2 * space * space;
+				const int targetGeo = Elems[seedTet].geo;
+
+				for (size_t head = 0; head < cavity.size(); ++head)
+				{
+					const int tet = cavity[head];
+					const int *fm = Elems[tet].form;
+					// Squared-distance spacing check against every cavity vertex (no sqrt).
+					for (int j = 0; j < 4; ++j)
+					{
+						const int v = fm[j];
+						if (nodeStamp[v] != stampEpoch)
+						{
+							nodeStamp[v] = stampEpoch;
+							const Node &nd = Nodes[v];
+							const double dx = pt[0] - nd.pt[0], dy = pt[1] - nd.pt[1], dz = pt[2] - nd.pt[2];
+							const double d2 = dx * dx + dy * dy + dz * dz;
+							if (minEdge2 > 0.0 && d2 < minEdge2)
+							{
+								clearTouched();
+								return false;
+							}
+							if (d2 < s2Space && d2 < sizeScale2 * nd.space * nd.space)
+							{
+								clearTouched();
+								return false;
+							}
+						}
+					}
+
+					const int32_t bndBits = Elems[tet].info & kBndMask;
+					for (int f = 0; f < 4; ++f)
+					{
+						if (bndBits & (1 << f))
+						{
+							cavBndMask[head] |= static_cast<uint8_t>(1u << f);
+							continue;
+						}
+						const int next = getNeig(tet, f);
+						if (next < 0 || Elems[next].info < 0 || ishulltet(next) || Elems[next].geo != targetGeo)
+						{
+							cavBndMask[head] |= static_cast<uint8_t>(1u << f);
+							continue;
+						}
+						int32_t &ninf = Elems[next].info;
+						if (ninf & kCavBit)
+							continue;
+						if (!(ninf & kTestedBit))
+						{
+							ninf |= kTestedBit;
+							touchedTets.push_back(next);
+							const int *nf = Elems[next].form;
+							const double val = dt::GEOM_FUNC::insphere(
+								Nodes[nf[0]].pt, Nodes[nf[1]].pt, Nodes[nf[2]].pt, Nodes[nf[3]].pt,
+								const_cast<double *>(pt));
+							if (val <= 0.0)
+							{
+								ninf = (ninf & kBndMask) | kTestedBit | kCavBit | (static_cast<int32_t>(cavity.size()) << kCavIdxShift);
+								cavity.push_back(next);
+								cavBndMask.push_back(0);
+							}
+							else
+							{
+								cavBndMask[head] |= static_cast<uint8_t>(1u << f);
+							}
+						}
+						else
+						{
+							cavBndMask[head] |= static_cast<uint8_t>(1u << f);
+						}
+					}
+				}
+
+				// Fast single-pass visibility + scale-invariant quality check; shrink to star-shaped if needed.
+				auto buildFaces = [&](bool fastMode, bool &visFailed) -> bool {
+					faces.clear();
+					visFailed = false;
+					bool allFastQual = true;
+					for (size_t i = 0; i < cavity.size(); ++i)
+					{
+						const int tet = cavity[i];
+						if (tet < 0)
+							continue;
+						const uint8_t fmask = cavBndMask[i];
+						if (!fmask)
+							continue;
+						const int *fm = Elems[tet].form;
+						const int32_t bndBits = Elems[tet].info & kBndMask;
+						const int geo = Elems[tet].geo;
+						for (int f = 0; f < 4; ++f)
+						{
+							if (!(fmask & (1u << f)))
+								continue;
+							const int out = getNeig(tet, f);
+							const int outOrd = getNeigOrd(tet, f);
+							if (fastMode && out >= 0 && (Elems[out].info & kCavBit))
+							{
+								visFailed = true;
+								return false;
+							}
+							const int b = fm[kDncVerts[f][0]], c = fm[kDncVerts[f][1]], d = fm[kDncVerts[f][2]];
+							const double *pb = Nodes[b].pt, *pc = Nodes[c].pt, *pd = Nodes[d].pt;
+							const double vol = dt::GEOM_FUNC::orient3d(
+								const_cast<double *>(pt), const_cast<double *>(pb),
+								const_cast<double *>(pd), const_cast<double *>(pc));
+							if (vol <= minVolume_bw)
+							{
+								visFailed = true;
+								return false;
+							}
+							if (allFastQual && geo != virtualID)
+							{
+								auto d2f = [](const double *u, const double *w) {
+									const double dx = u[0] - w[0], dy = u[1] - w[1], dz = u[2] - w[2];
+									return dx * dx + dy * dy + dz * dz;
+								};
+								const double norm = 0.5 * (d2f(pt, pb) + d2f(pt, pc) + d2f(pt, pd) +
+														   d2f(pb, pc) + d2f(pb, pd) + d2f(pc, pd));
+								if (!(vol > 1e-80 && vol < 1e80 && norm > 1e-80 && norm < 1e80 &&
+									  54.0 * vol * vol > 1.1e-24 * norm * norm * norm))
+									allFastQual = false;
+							}
+							FastFace ff;
+							ff.v[0] = b; ff.v[1] = c; ff.v[2] = d;
+							ff.outside = out; ff.outsideFace = outOrd;
+							ff.geo = geo;
+							ff.constrained = static_cast<uint8_t>((bndBits >> f) & 1);
+							ff.adj[0] = ff.adj[1] = ff.adj[2] = -1;
+							ff.adjFace[0] = ff.adjFace[1] = ff.adjFace[2] = -1;
+							faces.push_back(ff);
+						}
+					}
+					if (faces.empty())
+						return false;
+					if (!allFastQual)
+					{
+						for (const FastFace &ff : faces)
+						{
+							if (ff.geo == virtualID)
+								continue;
+							const double q = quality_sus(const_cast<double *>(pt),
+														 Nodes[ff.v[0]].pt, Nodes[ff.v[1]].pt, Nodes[ff.v[2]].pt);
+							if (!std::isfinite(q) || !(q >= 1e-8))
+								return false;
+						}
+					}
+					return true;
+				};
+
+				bool visFailed = false;
+				bool built = buildFaces(true, visFailed);
+				if (!built && visFailed)
+				{
+					// Shrink cavity until star-shaped (equivalent to adjustBWCavity).
+					adjQueued.assign(cavity.size(), 1);
+					adjQueue.clear();
+					adjQueue.reserve(cavity.size());
+					for (int i = 0; i < static_cast<int>(cavity.size()); ++i)
+						adjQueue.push_back(i);
+					while (!adjQueue.empty())
+					{
+						const int idx = adjQueue.back();
+						adjQueue.pop_back();
+						adjQueued[idx] = 0;
+						const int oldtet = cavity[idx];
+						if (oldtet < 0)
+							continue;
+						for (int j = 0; j < 4; ++j)
+						{
+							if (!(cavBndMask[idx] & (1u << j)))
+								continue;
+							const int outtet = getNeig(oldtet, j);
+							if (outtet >= 0 && (Elems[outtet].info & kCavBit))
+							{
+								if (!(Elems[oldtet].info & (1 << j)))
+								{
+									const int outord = getNeigOrd(oldtet, j);
+									cavBndMask[static_cast<size_t>((Elems[outtet].info >> kCavIdxShift) & kCavIdxMask)] &= static_cast<uint8_t>(~(1u << outord));
+									cavBndMask[idx] &= static_cast<uint8_t>(~(1u << j));
+									continue;
+								}
+							}
+							const int *fm = Elems[oldtet].form;
+							const double ori = dt::GEOM_FUNC::orient3d(
+								const_cast<double *>(pt),
+								Nodes[fm[kDncVerts[j][0]]].pt,
+								Nodes[fm[kDncVerts[j][2]]].pt,
+								Nodes[fm[kDncVerts[j][1]]].pt);
+							if (ori <= minVolume_bw)
+							{
+								for (int k = 0; k < 4; ++k)
+								{
+									const int nb = getNeig(oldtet, k);
+									if (nb < 0)
+										continue;
+									if (Elems[nb].info & kCavBit)
+									{
+										const int ni = (Elems[nb].info >> kCavIdxShift) & kCavIdxMask;
+										cavBndMask[ni] |= static_cast<uint8_t>(1u << getNeigOrd(oldtet, k));
+										if (!adjQueued[ni])
+										{
+											adjQueue.push_back(ni);
+											adjQueued[ni] = 1;
+										}
+									}
+									else
+									{
+										Elems[nb].info &= (kBndMask | kTestedBit);
+									}
+								}
+								cavity[idx] = -1;
+								Elems[oldtet].info &= (kBndMask | kTestedBit);
+								break;
+							}
+						}
+					}
+					built = buildFaces(false, visFailed);
+				}
+				if (!built)
+				{
+					clearTouched();
+					return false;
+				}
+
+				// Pair cavity boundary edges (dense fast path for <= 32 vertices).
+				bool paired = false;
+				if (faces.size() <= 60)
+				{
+					if (++localVertEpoch == 0)
+					{
+						std::fill(localVertStamp.begin(), localVertStamp.end(), 0);
+						localVertEpoch = 1;
+					}
+					int vCount = 0;
+					bool denseOk = true;
+					denseVerts.resize(faces.size());
+					for (size_t i = 0; i < faces.size() && denseOk; ++i)
+					{
+						for (int j = 0; j < 3; ++j)
+						{
+							const int vid = faces[i].v[j];
+							if (localVertStamp[vid] != localVertEpoch)
+							{
+								if (vCount >= 32) { denseOk = false; break; }
+								localVertStamp[vid] = localVertEpoch;
+								localVertId[vid] = static_cast<uint8_t>(vCount++);
+							}
+							denseVerts[i][j] = localVertId[vid];
+						}
+					}
+					if (denseOk)
+					{
+						if (++denseEdgeEpoch == (1u << 23))
+						{
+							denseEdges.fill(0);
+							denseEdgeEpoch = 1;
+						}
+						const uint32_t ep = denseEdgeEpoch << 9;
+						size_t unpaired = 0;
+						bool manifold = true;
+						for (size_t i = 0; i < faces.size() && manifold; ++i)
+						{
+							for (int side = 0; side < 3; ++side)
+							{
+								int a = denseVerts[i][(side + 1) % 3], b = denseVerts[i][(side + 2) % 3];
+								if (a > b) std::swap(a, b);
+								uint32_t &entry = denseEdges[a * 32 + b];
+								if ((entry & ~511u) != ep)
+								{
+									entry = ep | static_cast<uint32_t>(i * 3 + side + 1);
+									++unpaired;
+								}
+								else
+								{
+									if (entry & 256u) { manifold = false; break; }
+									const unsigned prev = (entry & 255u) - 1;
+									const int pf = static_cast<int>(prev / 3);
+									const int ps = static_cast<int>(prev % 3);
+									entry |= 256u;
+									--unpaired;
+									faces[i].adj[side] = pf;
+									faces[i].adjFace[side] = ps + 1;
+									faces[pf].adj[ps] = static_cast<int>(i);
+									faces[pf].adjFace[ps] = side + 1;
+								}
+							}
+						}
+						paired = manifold && unpaired == 0;
+					}
+					else
+					{
+						// Fall through to hash edge table for >32 boundary vertices.
+						fallbackEdges.clear();
+						size_t unpaired = 0;
+						bool manifold = true;
+						for (int i = 0; i < static_cast<int>(faces.size()) && manifold; ++i)
+						{
+							for (int side = 0; side < 3; ++side)
+							{
+								int a = faces[i].v[(side + 1) % 3], b = faces[i].v[(side + 2) % 3];
+								if (a > b) std::swap(a, b);
+								const uint64_t key = (uint64_t(uint32_t(a)) << 32) | uint32_t(b);
+								bool ins = false;
+								auto &slot = fallbackEdges.insert(key, i, side, ins);
+								if (ins) ++unpaired;
+								else
+								{
+									if (slot.paired) { manifold = false; break; }
+									slot.paired = true;
+									--unpaired;
+									faces[i].adj[side] = slot.face;
+									faces[i].adjFace[side] = slot.side + 1;
+									faces[slot.face].adj[slot.side] = i;
+									faces[slot.face].adjFace[slot.side] = side + 1;
+								}
+							}
+						}
+						paired = manifold && unpaired == 0;
+					}
+				}
+				else
+				{
+					fallbackEdges.clear();
+					size_t unpaired = 0;
+					bool manifold = true;
+					for (int i = 0; i < static_cast<int>(faces.size()) && manifold; ++i)
+					{
+						for (int side = 0; side < 3; ++side)
+						{
+							int a = faces[i].v[(side + 1) % 3], b = faces[i].v[(side + 2) % 3];
+							if (a > b) std::swap(a, b);
+							const uint64_t key = (uint64_t(uint32_t(a)) << 32) | uint32_t(b);
+							bool ins = false;
+							auto &slot = fallbackEdges.insert(key, i, side, ins);
+							if (ins) ++unpaired;
+							else
+							{
+								if (slot.paired) { manifold = false; break; }
+								slot.paired = true;
+								--unpaired;
+								faces[i].adj[side] = slot.face;
+								faces[i].adjFace[side] = slot.side + 1;
+								faces[slot.face].adj[slot.side] = i;
+								faces[slot.face].adjFace[slot.side] = side + 1;
+							}
+						}
+					}
+					paired = manifold && unpaired == 0;
+				}
+				if (!paired)
+				{
+					clearTouched();
+					return false;
+				}
+
+				// Compact live cavity slots and verify safe in-place reuse before clearing marks.
+				size_t liveCavCount = 0;
+				for (int t : cavity)
+					if (t >= 0) cavity[liveCavCount++] = t;
+				cavity.resize(liveCavCount);
+
+				bool canReuse = true;
+				for (const FastFace &ff : faces)
+					if (ff.outside >= 0 && (Elems[ff.outside].info & kCavBit)) { canReuse = false; break; }
+
+				clearTouched();
+
+				// Allocate node and reuse cavity slots in-place (LIFO fallback for excess).
+				const int iNod = addNode(pt[0], pt[1], pt[2], space);
+				slots.clear();
+				const size_t reused = canReuse ? std::min(cavity.size(), faces.size()) : 0;
+				for (size_t i = 0; i < reused; ++i)
+					slots.push_back(cavity[i]);
+				for (size_t i = reused; i < faces.size(); ++i)
+				{
+					if (!freeElems.empty())
+					{
+						slots.push_back(freeElems.back());
+						freeElems.pop_back();
+					}
+					else
+					{
+						slots.push_back(static_cast<int>(Elems.size()));
+						Elems.push_back(Elem());
+					}
+				}
+
+				if (QuantityControl)
+				{
+					for (int t : cavity) --GeoNum[Elems[t].geo];
+					for (const FastFace &ff : faces) ++GeoNum[ff.geo];
+				}
+
+				// Write new tetrahedra directly into `Elems` (skipping old-node P2T writes).
+				for (size_t i = 0; i < faces.size(); ++i)
+				{
+					const FastFace &ff = faces[i];
+					const int slot = slots[i];
+					Elem &el = Elems[slot];
+					el.form[0] = iNod; el.form[1] = ff.v[0]; el.form[2] = ff.v[1]; el.form[3] = ff.v[2];
+					el.geo = ff.geo;
+					el.info = ff.constrained; // bit 0 = face 0 is constrained boundary
+					el.q = -1;
+					el.neig[0] = (ff.outside >= 0) ? ((static_cast<int32_t>(ff.outside) << 2) | ff.outsideFace) : -1;
+					el.neig[1] = (static_cast<int32_t>(slots[ff.adj[0]]) << 2) | ff.adjFace[0];
+					el.neig[2] = (static_cast<int32_t>(slots[ff.adj[1]]) << 2) | ff.adjFace[1];
+					el.neig[3] = (static_cast<int32_t>(slots[ff.adj[2]]) << 2) | ff.adjFace[2];
+					if (ff.outside >= 0)
+						Elems[ff.outside].neig[ff.outsideFace] = static_cast<int32_t>(slot) << 2;
+				}
+				Nodes[iNod].tet = slots.back();
+				lastNewTet = slots.back();
+
+				// Recycle any excess cavity slots into LIFO free stack.
+				for (size_t i = reused; i < cavity.size(); ++i)
+				{
+					const int delT = cavity[i];
+					Elem &el = Elems[delT];
+					el.form[0] = el.form[1] = el.form[2] = el.form[3] = -1;
+					el.neig[0] = el.neig[1] = el.neig[2] = el.neig[3] = -1;
+					el.info = -1; el.geo = -1; el.q = -1;
+					freeElems.push_back(delT);
+				}
+				for (int s : slots)
+					newElemsOut.push_back(s);
+				return true;
+			};
+
+			// Morton-ordered active-tet serial refinement: spatial cache locality with zero collision waste.
+			struct MortonTet { uint32_t key; int tet; };
+			std::vector<MortonTet> mOrder, mScratch;
+			std::vector<int> nextActive;
+			std::vector<uint32_t> nextActiveStamp(Elems.size() * 2 + 1024, 0);
+			uint32_t nextActiveEpoch = 1;
+			std::vector<uint8_t> done(Elems.size(), 0);
+			std::vector<int> insertedTets;
+			insertedTets.reserve(128);
+			int loop = 0;
+
+			while (!activeTets.empty())
+			{
+				const auto tPass0 = getTime_now();
+				// Sort live active tets by 30-bit Morton key of vertex 0 (O(N) 3-pass radix sort).
+				mOrder.clear();
+				mOrder.reserve(activeTets.size());
+				for (int t : activeTets)
+				{
+					if (t < 0 || t >= static_cast<int>(Elems.size()) || isDelEle(t) ||
+						isvirtualtet(t) || ishulltet(t))
+						continue;
+					if (static_cast<size_t>(t) < done.size() && done[t])
+						continue;
+					mOrder.push_back(MortonTet{mortonKey(Nodes[Elems[t].form[0]].pt), t});
+				}
+				if (mOrder.size() > 64)
+				{
+					mScratch.resize(mOrder.size());
+					for (int shift = 0; shift < 30; shift += 10)
+					{
+						std::array<size_t, 1024> offset{};
+						for (const auto &e : mOrder) ++offset[(e.key >> shift) & 1023];
+						size_t total = 0;
+						for (auto &cnt : offset) { const size_t old = cnt; cnt = total; total += old; }
+						for (const auto &e : mOrder) mScratch[offset[(e.key >> shift) & 1023]++] = e;
+						mOrder.swap(mScratch);
+					}
+				}
+
+				int success = 0;
+				int walkHint = -1;
+				nextActive.clear();
+				if (++nextActiveEpoch == 0)
+				{
+					std::fill(nextActiveStamp.begin(), nextActiveStamp.end(), 0);
+					nextActiveEpoch = 1;
+				}
+				for (const auto &entry : mOrder)
+				{
+					const int t = entry.tet;
+					if (isDelEle(t) || isvirtualtet(t) || ishulltet(t))
+						continue;
+					if (static_cast<size_t>(t) < done.size() && done[t])
+						continue;
+					double pt[3];
+					double space = 0.0;
+					int locTet = t, coFaceTet = -1;
+					const int candKind = buildCandidate(t, pt, space, locTet, coFaceTet);
+					if (candKind == 0)
+					{
+						if (static_cast<size_t>(t) >= done.size())
+							done.resize(Elems.size(), 0);
+						done[t] = 1;
+						continue;
+					}
+					insertedTets.clear();
+					bool ok = insertInPlaceBW(locTet, coFaceTet, pt, space, insertedTets, walkHint);
+					if (!ok && candKind == 1 && !isDelEle(t))
+					{
+						double bsp = 0.0;
+						if (refineCandidateSize(t, sizeScale, pt, bsp))
+						{
+							insertedTets.clear();
+							ok = insertInPlaceBW(t, -1, pt, bsp, insertedTets, walkHint);
+						}
+					}
+					if (ok)
+					{
+						++success;
+						if (done.size() < Elems.size())
+							done.resize(Elems.size(), 0);
+						if (nextActiveStamp.size() < Elems.size())
+							nextActiveStamp.resize(Elems.size() * 2, 0);
+						for (int nt : insertedTets)
+						{
+							done[nt] = 0;
+							if (nextActiveStamp[nt] != nextActiveEpoch)
+							{
+								nextActiveStamp[nt] = nextActiveEpoch;
+								nextActive.push_back(nt);
+							}
+						}
+					}
+					else
+					{
+						if (static_cast<size_t>(t) >= done.size())
+							done.resize(Elems.size(), 0);
+						done[t] = 1;
+					}
+				}
+				if (infolevel > 0)
+					meshLogger->debug("Loop:{: <2} act:{: <7} add:{: <6} t={:.3f}s Elem:{} Node:{}",
+						loop++, (int)mOrder.size(), success,
+						getTime(tPass0, getTime_now()), (int)Elems.size(), (int)Nodes.size());
+				if (success == 0)
+					break;
+				activeTets.swap(nextActive);
+			}
+
+			for (int t : freeElems)
+				Evacancy.push(t);
+		}
+		else
+		{
+			// Legacy serial path for anisotropic metrics / external sizingFunc / growsize < 1.
+			BWPlan refinePlan;
+			size_t tetCap = std::max<size_t>(Elems.size() * 2, 1024);
+			size_t nodeCap = std::max<size_t>(Nodes.size() * 2, 1024);
+			refinePlan.tetInfo.index(tetCap);
+			refinePlan.nodeInfo.index(nodeCap);
+			std::vector<int> refineSlots;
+
+			BWRequest request;
+			request.info = 2;
+			request.initShell = initBWshell;
+			request.acceptance = bwAcceptance;
+			request.trackAccess = false;
+			request.collectLockNodes = false;
+			request.skipOldP2T = true;
+			request.boundaryNodes = &boundaryNodes;
+			request.seeds.resize(1);
+
+			int loop = 0;
+			std::vector<uint8_t> rejected(Elems.size(), 0);
+			while (1)
+			{
+				int success = 0;
+				int n = static_cast<int>(Elems.size());
+				for (int i = 0; i < n; i++)
+				{
+					if (rejected[i] || isDelEle(i) || isvirtualtet(i) || ishulltet(i))
+						continue;
+					if (!refineCandidateSize(i, args.size, request.point.data(), request.space))
 					{
 						rejected[i] = 1;
 						continue;
 					}
-				}
-				else if (!refineCandidateSize(i, args.size, request.point.data(), request.space))
-				{
-					rejected[i] = 1;
-					continue;
-				}
-				int iNod = -1;
-				if (anisotropic || !Nvacancy.empty())
-				{
-					iNod = addNode(request.point[0], request.point[1], request.point[2], request.space);
-					if (anisotropic)
+					int iNod = -1;
+					if (anisotropic || !Nvacancy.empty())
 					{
-						request.anisotropic = true;
-						request.metric = AniSol[iNod];
-					}
-					request.boundary = isbndpnt(iNod);
-				}
-				else
-				{
-					request.anisotropic = false;
-					request.boundary = false;
-				}
-				request.node = iNod;
-				request.seeds[0] = seedTet;
-
-				if (Elems.size() > tetCap)
-				{
-					tetCap = std::max(Elems.size() * 2, tetCap * 2);
-					refinePlan.tetInfo.index(tetCap);
-				}
-				if (Nodes.size() > nodeCap)
-				{
-					nodeCap = std::max(Nodes.size() * 2, nodeCap * 2);
-					refinePlan.nodeInfo.index(nodeCap);
-				}
-
-				BWStatus planStatus = planBW(*this, request, refinePlan);
-				if (planStatus != BWStatus::Ready && usedOffCenter)
-				{
-					// Fallback to barycenter only if the source tet still fails size check on its own.
-					if (refineCandidateSize(i, args.size, request.point.data(), request.space))
-					{
-						request.seeds[0] = i;
-						planStatus = planBW(*this, request, refinePlan);
-					}
-				}
-
-				if (planStatus == BWStatus::Ready)
-				{
-					if (iNod < 0)
 						iNod = addNode(request.point[0], request.point[1], request.point[2], request.space);
-					refineSlots.clear();
-					refineSlots.reserve(refinePlan.faces.size());
-					for (size_t fi = 0; fi < refinePlan.faces.size(); ++fi)
-						refineSlots.push_back(addElem());
-					commitBW(*this, refinePlan, iNod, refineSlots);
-					finishBW(*this, refinePlan, -1);
-
-					success++;
-					rejected.resize(Elems.size(), 0);
-					for (int t : refinePlan.newElements)
-						rejected[t] = 0;
-					updateSize(iNod, args);
-					if (infolevel >= 2)
-					{
-						if (Nodes.size() % 1000000 == 0)
+						if (anisotropic)
 						{
-							printMemoryUsage();
+							request.anisotropic = true;
+							request.metric = AniSol[iNod];
 						}
+						request.boundary = isbndpnt(iNod);
+					}
+					else
+					{
+						request.anisotropic = false;
+						request.boundary = false;
+					}
+					request.node = iNod;
+					request.seeds[0] = i;
+
+					if (Elems.size() > tetCap)
+					{
+						tetCap = std::max(Elems.size() * 2, tetCap * 2);
+						refinePlan.tetInfo.index(tetCap);
+					}
+					if (Nodes.size() > nodeCap)
+					{
+						nodeCap = std::max(Nodes.size() * 2, nodeCap * 2);
+						refinePlan.nodeInfo.index(nodeCap);
+					}
+
+					BWStatus planStatus = planBW(*this, request, refinePlan);
+					if (planStatus == BWStatus::Ready)
+					{
+						if (iNod < 0)
+							iNod = addNode(request.point[0], request.point[1], request.point[2], request.space);
+						refineSlots.clear();
+						refineSlots.reserve(refinePlan.faces.size());
+						for (size_t fi = 0; fi < refinePlan.faces.size(); ++fi)
+							refineSlots.push_back(addElem());
+						commitBW(*this, refinePlan, iNod, refineSlots);
+						finishBW(*this, refinePlan, -1);
+
+						success++;
+						rejected.resize(Elems.size(), 0);
+						for (int t : refinePlan.newElements)
+							rejected[t] = 0;
+						updateSize(iNod, args);
+					}
+					else
+					{
+						rejected[i] = 1;
+						if (iNod >= 0)
+							DelNod(iNod);
 					}
 				}
-				else
-				{
-					rejected[i] = 1;
-					if (iNod >= 0)
-						DelNod(iNod);
-				}
+				if (infolevel > 0)
+					meshLogger->debug("Loop:{: <2} add:{: <5} Elem:{: <8} Node:{: <8}", loop++, success, (int)Elems.size(), (int)Nodes.size());
+				if (success == 0)
+					break;
 			}
-			//
-			if (infolevel > 0)
-				meshLogger->debug("Loop:{: <2} add:{: <5} Elem:{: <8} Node:{: <8}", loop++, success, (int)Elems.size(), (int)Nodes.size());
-			if (success == 0)
-				break; // can't create new tet economically
 		}
 	}
 	// need clear Elems'info and set point to tet
@@ -1801,7 +2520,7 @@ int DT::BW_insert_vertex(int iNod, std::vector<int> &srchtet, int info, int thre
 		~Occupation()
 		{
 			for (int node : acquired)
-				mesh.clearOccupying(mesh.Nodes[node].occupying, owner);
+				mesh.clearOccupyNode(node, owner);
 		}
 	} occupation{*this, thread_n, {}};
 	if (thread_n >= 0)
@@ -1809,11 +2528,8 @@ int DT::BW_insert_vertex(int iNod, std::vector<int> &srchtet, int info, int thre
 		occupation.acquired.reserve(plan.lockNodes.size());
 		for (int node : plan.lockNodes)
 		{
-			int expected = -1;
-			if (Nodes[node].occupying.compare_exchange_strong(expected, thread_n))
+			if (tryOccupyNode(node, thread_n))
 				occupation.acquired.push_back(node);
-			else if (expected != thread_n)
-				return -1;
 		}
 	}
 	std::vector<int> &slots = serialBW.slots;
@@ -1840,7 +2556,7 @@ int DT::BW_insert_vertex(int iNod, std::vector<int> &srchtet, int info, int thre
 	if (info == 0)
 		srchtet[0] = slots.back();
 	if (thread_n >= 0)
-		clearOccupying(Nodes[iNod].occupying, thread_n);
+		clearOccupyNode(iNod, thread_n);
 	return 1;
 }
 
@@ -1971,10 +2687,10 @@ int DT::findShell(const int t, const int p2, const int p3,
 		pEnd = Elems[nowt].form[neigOrd]; // update end pEnd
 		if (thread_n != -1 && pEnd != pStart)
 		{
-			if (!tryOccupying(Nodes[pEnd].occupying, thread_n))
+			if (!tryOccupyNode(pEnd, thread_n))
 			{
 				for (i = 2; i < shell_point.size(); i++)
-					clearOccupying(Nodes[shell_point[i]].occupying, thread_n);
+					clearOccupyNode(shell_point[i], thread_n);
 				return -1;
 			}
 		}
@@ -2075,7 +2791,7 @@ int DT::findSphere_pnt(const int p, std::unordered_set<int> &Sphere_pnt)
 	Sphere_pnt.clear();
 	std::vector<int> Sphere;
 	iElm = getP2T(p);
-	set_bit(Elems[iElm].info, 31); // o_bit mean this tet has been visited
+	set_bit(Elems[iElm].info, 27); // bit 27 mean this tet has been visited
 	que.push(iElm);
 	while (!que.empty())
 	{
@@ -2087,7 +2803,7 @@ int DT::findSphere_pnt(const int p, std::unordered_set<int> &Sphere_pnt)
 		{ // p don't in iElm
 			for (i = 0; i < Sphere.size(); i++)
 			{
-				clear_bit(Elems[Sphere[i]].info, 31); // Clear position 0 bit
+				clear_bit(Elems[Sphere[i]].info, 27);
 			}
 			return -1;
 		}
@@ -2098,16 +2814,16 @@ int DT::findSphere_pnt(const int p, std::unordered_set<int> &Sphere_pnt)
 			nig = getNeig(iElm, src[i]);
 			if (nig == -1)
 				continue;
-			if (get_bit(Elems[nig].info, 31)) // neig has been visited
+			if (get_bit(Elems[nig].info, 27)) // neig has been visited
 				continue;
-			set_bit(Elems[nig].info, 31); // o_bit mean this tet has been visited
+			set_bit(Elems[nig].info, 27); // bit 27 mean this tet has been visited
 			que.push(nig);
 		}
 	}
 	// clear info
 	for (i = 0; i < Sphere.size(); i++)
 	{
-		clear_bit(Elems[Sphere[i]].info, 31); // Clear position 0 bit
+		clear_bit(Elems[Sphere[i]].info, 27);
 	}
 	return Sphere_pnt.size();
 }
@@ -2140,7 +2856,7 @@ int DT::findSphere_tri(const int p, std::unordered_set<int> &Sphere_tri)
 		throw EXCEPTIONSTRING(std::string("error exit in") + std::string(__FILE__) + std::to_string(__LINE__));
 	}
 
-	set_bit(Elems[iElm].info, 31); // o_bit mean this tet has been visited
+	set_bit(Elems[iElm].info, 27); // bit 27 mean this tet has been visited
 	que.push(iElm);
 	visitE.emplace_back(iElm);
 
@@ -2167,9 +2883,9 @@ int DT::findSphere_tri(const int p, std::unordered_set<int> &Sphere_tri)
 			int nig = getNeig(iElm, src[i]);
 			if (nig == -1)
 				continue;
-			if (get_bit(Elems[nig].info, 31)) // neig has been visited
+			if (get_bit(Elems[nig].info, 27)) // neig has been visited
 				continue;
-			set_bit(Elems[nig].info, 31); // o_bit mean this tet has been visited
+			set_bit(Elems[nig].info, 27); // bit 27 mean this tet has been visited
 			que.push(nig);
 			visitE.emplace_back(nig);
 		}
@@ -2180,7 +2896,7 @@ int DT::findSphere_tri(const int p, std::unordered_set<int> &Sphere_tri)
 	// clear info
 	for (int i = 0; i < visitE.size(); i++)
 	{
-		clear_bit(Elems[visitE[i]].info, 31); // Clear position 0 bit
+		clear_bit(Elems[visitE[i]].info, 27);
 	}
 
 	if (it == -1)
@@ -5973,7 +6689,7 @@ int DT::removeface(std::vector<int> &oldtet, int ia, int info, int thread_n)
 
 	if (thread_n != -1)
 	{
-		if (!tryOccupying(Nodes[e].occupying, thread_n))
+		if (!tryOccupyNode(e, thread_n))
 		{
 			return -1;
 		}
@@ -6047,24 +6763,24 @@ int DT::removeface(std::vector<int> &oldtet, int ia, int info, int thread_n)
                 (improve_Metric == VOLUME_SKEWNESS_METRIC && std::min({q1,q2,q3}) <= minq + 1e-15))
 			{
 				if (thread_n != -1)
-					clearOccupying(Nodes[e].occupying, thread_n);
+					clearOccupyNode(e, thread_n);
 				return 0; // if create worse tet
 			}
 		}
 		flip23(oldtet, ia, thread_n);
 		if (thread_n != -1)
 		{
-			clearOccupying(Nodes[a].occupying, thread_n);
-			clearOccupying(Nodes[b].occupying, thread_n);
-			clearOccupying(Nodes[c].occupying, thread_n);
-			clearOccupying(Nodes[d].occupying, thread_n);
-			clearOccupying(Nodes[e].occupying, thread_n);
+			clearOccupyNode(a, thread_n);
+			clearOccupyNode(b, thread_n);
+			clearOccupyNode(c, thread_n);
+			clearOccupyNode(d, thread_n);
+			clearOccupyNode(e, thread_n);
 		}
 		return 1;
 	}
 
 	if (thread_n != -1)
-		clearOccupying(Nodes[e].occupying, thread_n);
+		clearOccupyNode(e, thread_n);
 
 	if (flipflag != 1 && !improve_step)
 	{
@@ -6126,7 +6842,7 @@ int DT::removeInteriorEdge(std::vector<int> &oldtet, int ia, int ib, int info,
 		{
 			if (owner >= 0)
 				for (size_t i = 2; i < points.size(); ++i)
-					mesh->clearOccupying(mesh->Nodes[points[i]].occupying, owner);
+					mesh->clearOccupyNode(points[i], owner);
 		}
 	} shellRelease{this, shell_point, thread_n};
 
@@ -6162,10 +6878,10 @@ int DT::removeInteriorEdge(std::vector<int> &oldtet, int ia, int ib, int info,
 	{
 		if (thread_n != -1)
 		{
-			clearOccupying(Nodes[pa].occupying, thread_n);
-			clearOccupying(Nodes[pb].occupying, thread_n);
+			clearOccupyNode(pa, thread_n);
+			clearOccupyNode(pb, thread_n);
 			for (int i = 0; i < shell_point.size(); i++)
-				clearOccupying(Nodes[shell_point[i]].occupying, thread_n);
+				clearOccupyNode(shell_point[i], thread_n);
 		}
 		flipCount = 0;
 		return 1; // remove success
@@ -6179,7 +6895,7 @@ int DT::removeInteriorEdge(std::vector<int> &oldtet, int ia, int ib, int info,
 
 	if (thread_n != -1)
 		for (int i = 2; i < shell_point.size(); i++)
-			clearOccupying(Nodes[shell_point[i]].occupying, thread_n);
+			clearOccupyNode(shell_point[i], thread_n);
 
 	flipCount = 0;
 	return 0;
@@ -8665,7 +9381,7 @@ void DT::updateSize(int iNod, Args &args)
 	Node *tempN = &Nodes[iNod];
 	if (args.sizingFunc)
 	{
-		tempN->space = std::min(tempN->space, (args.sizingFunc)(tempN->pt[0], tempN->pt[1], tempN->pt[2]));
+		tempN->space = static_cast<float>(std::min<double>(tempN->space, (args.sizingFunc)(tempN->pt[0], tempN->pt[1], tempN->pt[2])));
 	}
 	return;
 }
@@ -8727,7 +9443,7 @@ void DT::buildspace(Mesh &mesh, Args &args)
 				meshLogger->warn("Input Size <= 0");
 				continue;
 			}
-			Nodes[i].space = std::min(Nodes[i].space, s);
+			Nodes[i].space = static_cast<float>(std::min<double>(Nodes[i].space, s));
 		}
 	}
 
@@ -8745,7 +9461,7 @@ void DT::buildspace(Mesh &mesh, Args &args)
 				meshLogger->warn("Input Size <= 0");
 				continue;
 			}
-			Nodes[i].space = std::min(Nodes[i].space, s);
+			Nodes[i].space = static_cast<float>(std::min<double>(Nodes[i].space, s));
 		}
 	}
 
@@ -8760,6 +9476,8 @@ bool DT::refineCandidateSize(int tet, double spacing, double *point, double &spa
 	const int *vertices = Elems[tet].form;
 	double lengths[4];
 	space = 0;
+	double lipCap = DBL_MAX;
+	constexpr double kTetLipSlope = 0.8164965809277260; // sqrt(2/3), regular tet altitude/edge
 	for (int j = 0; j < 4; ++j)
 	{
 		Node &node = Nodes[vertices[j]];
@@ -8767,10 +9485,11 @@ bool DT::refineCandidateSize(int tet, double spacing, double *point, double &spa
 		const double h = node.space;
 		if (d < lowerBound && d < spacing * h)
 			return false;
-		// g=1 interpolates the four sizes. Each source contributes at most g*h.
-		space += h + (growsize - 1) * std::min(d, h);
+		// g=1 interpolates the four sizes; Lipschitz envelope bounds multiscale jumps uniformly.
+		space += h + (growsize - 1.0) * std::min(d, h);
+		lipCap = std::min(lipCap, h + kTetLipSlope * d);
 	}
-	space *= 0.25;
+	space = std::min(0.25 * space, lipCap);
 	if (maxEdge > 0)
 		space = std::min(maxEdge, space);
 	if (minEdge > 0)

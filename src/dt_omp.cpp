@@ -177,7 +177,7 @@ int DT::addNode(double x, double y, double z, double space, int thread_n, bool U
 			Nodes[newN].pt[0] = x;
 			Nodes[newN].pt[1] = y;
 			Nodes[newN].pt[2] = z;
-			Nodes[newN].space = space;
+			Nodes[newN].space = static_cast<float>(space);
 			Nodes[newN].info = 0;
 			Nodes[newN].tet = 0;
 			Nodes[newN].type = 0;
@@ -187,7 +187,6 @@ int DT::addNode(double x, double y, double z, double space, int thread_n, bool U
 			Nodes.push_back(Node(x, y, z, space));
 		}
 	}
-	Nodes[newN].occupying.store(thread_n);
 
 	return newN;
 }

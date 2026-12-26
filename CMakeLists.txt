@@ -44,6 +44,9 @@ set_target_properties(dt PROPERTIES CXX_EXTENSIONS OFF POSITION_INDEPENDENT_CODE
 
 if(MSVC)
     target_compile_definitions(dt PUBLIC FMT_UNICODE=0)
+    target_compile_options(dt PRIVATE $<$<CONFIG:Release>:/GL /arch:AVX2>)
+    target_link_options(dt INTERFACE $<$<CONFIG:Release>:/LTCG>)
+    set_target_properties(dt PROPERTIES STATIC_LIBRARY_FLAGS_RELEASE "/LTCG")
 endif()
 if(WIN32)
     target_link_libraries(dt PRIVATE psapi)

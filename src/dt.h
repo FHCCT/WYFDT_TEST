@@ -425,24 +425,8 @@ namespace dt {
 		void evalNodesToSmooth(std::vector<int>& nodesToSmooth, double improve_goal);
         void colorBadQualityNodes(std::vector<std::vector<int>>& colors, double improve_goal);
 	    // atomic operation
-		inline bool tryOccupying(std::atomic<int>& occupying, int thread_n) {
-			int current = occupying.load(std::memory_order_relaxed);
-
-			if (current == thread_n) {
-				return true;
-			}
-
-			if (current == -1) {
-				int expected = -1;
-				return occupying.compare_exchange_strong(expected, thread_n);
-			}
-
-			return false;
-		}
-		inline void clearOccupying(std::atomic<int>& occupying, int thread_n) {
-			int expected = thread_n;
-			occupying.compare_exchange_strong(expected, -1);
-		}
+		inline bool tryOccupyNode(int /*node*/, int /*thread_n*/) { return true; }
+		inline void clearOccupyNode(int /*node*/, int /*thread_n*/) {}
 
 		/**************************  function *************************/
 		int addElem(bool UseVacancy = true);
@@ -452,15 +436,15 @@ namespace dt {
 		int addNode(bool UseVacancy = true);
 		int addNode(double x, double y, double z, double space, bool UseVacancy = true);
 		int addNode(double x, double y, double z, double space, int thread, bool UseVacancy = true);
-		bool isDelEle(int E);
-		bool isDelNod(int N);
+		inline bool isDelEle(int E) { return Elems[E].info < 0; }
+		inline bool isDelNod(int N) { return Nodes[N].info < 0; }
 		void DelEle(int E);
 		void DelEle(int E, int thread_n);
 		void DelNod(int N);
 		//-------------------- Mesh info set and read --------------------
 		int isNod_in_Tet(int iNod, int tet);
-		int setP2T(int p, int t);
-		int getP2T(int p);
+		inline int setP2T(int p, int t) { return Nodes[p].tet = t; }
+		inline int getP2T(int p) { return Nodes[p].tet; }
 		void setAllP2T();//set all point to tet
 		bool isDelSurTri(int i);
 		bool isDelSurEdg(int i);
@@ -471,12 +455,12 @@ namespace dt {
 		int findTriParent(int i);
 		bool isBndEdg(const int p1, const int p2);
 		bool isBndTri(const int p1, const int p2, const int p3);
-		void clearbndpnt(int i);
-		bool isbndpnt(int i);
-		void setbndpnt(int i);
-		bool isFacetpnt(int i);
-		bool isSegmentpnt(int i);
-		bool isCornerpnt(int i);
+		inline void clearbndpnt(int i) { Nodes[i].type = 0; }
+		inline bool isbndpnt(int i) { return Nodes[i].type > 0; }
+		inline void setbndpnt(int i) { Nodes[i].type = 1; }
+		inline bool isFacetpnt(int i) { return Nodes[i].type == 1; }
+		inline bool isSegmentpnt(int i) { return Nodes[i].type == 3; }
+		inline bool isCornerpnt(int i) { return Nodes[i].type == 2 || Nodes[i].type > 3; }
 		inline int set_bit(int& info, int x) { return info = info | (1 << x); }
 		inline int clear_bit(int& info, int x) { return info = info & ~(1 << x); }
 		inline int get_bit(int info, int x) { return (info >> x) & 1; }
@@ -499,7 +483,7 @@ namespace dt {
 			if (Elems[t1].neig[i] == -1) return -1;
 			return Elems[t1].neig[i] & 3;
 		}
-		int getoppoP(int tet, int i);
+		inline int getoppoP(int tet, int i) { return Elems[getNeig(tet, i)].form[getNeigOrd(tet, i)]; }
 		//--------------------- Mesh Quality ---------------------
 		void printfDihedral(double& minD, double& minAvgD, double& maxD, double& maxAvgD);
         // minimumOnly leaves maxangle/Dihedral unmeasured and allocates no angle array.

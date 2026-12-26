@@ -6,16 +6,6 @@
 
 namespace dt {
 int64_t& BWScratchTable::operator[](int key) {
-    if (initialMesh) {
-        int64_t& value = initialMesh->Elems[key].info;
-        // Bit 28 is unused in the initial triangulation and survives cavity
-        // adjustment's low-bit mask. Every borrowed value is restored exactly.
-        if (!(value & (int64_t(1) << 28))) {
-            savedFlags.push_back({key, value});
-            value = int64_t(1) << 28;
-        }
-        return value;
-    }
     if (indexedEpoch) {
         if (indexedStamps[key] != indexedEpoch) {
             indexedStamps[key] = indexedEpoch;
@@ -37,14 +27,6 @@ int64_t& BWScratchTable::operator[](int key) {
     return slots[pos].value;
 }
 
-void BWScratchTable::borrowInitialFlags(DT& mesh) {
-    // Other algorithms may already own bit 28. Keep the ordinary scratch
-    // table in that case; a freshly initialized Delaunay mesh has zero flags.
-    for (size_t t = 0; t < mesh.Elems.size(); ++t)
-        if (mesh.Elems[t].info >= 0 && (mesh.Elems[t].info & (int64_t(1) << 28))) return;
-    initialMesh = &mesh;
-}
-
 void BWScratchTable::index(size_t size) {
     indexedValues.resize(size);
     indexedStamps.resize(size, 0);
@@ -64,11 +46,6 @@ void BWScratchTable::grow() {
 }
 
 void BWScratchTable::clear() {
-    if (initialMesh) {
-        for (const auto& saved : savedFlags) initialMesh->Elems[saved.first].info = saved.second;
-        savedFlags.clear();
-        return;
-    }
     if (indexedEpoch) {
         if (++indexedEpoch == 0) {
             std::fill(indexedStamps.begin(), indexedStamps.end(), 0);
@@ -806,15 +783,15 @@ void commitBW(DT& m, BWPlan& p, int node, const std::vector<int>& slots) {
         const BWFace& f = p.faces[i];
         Elem element(node, f.vertices[0], f.vertices[1], f.vertices[2]);
         element.geo = f.geo;
-        if (f.outside >= 0) element.neig[0] = (int64_t(f.outside) << 2) | f.outsideFace;
+        if (f.outside >= 0) element.neig[0] = (static_cast<int32_t>(f.outside) << 2) | f.outsideFace;
         for (int side = 0; side < 3; ++side)
-            element.neig[side + 1] = (int64_t(slots[f.adjacent[side]]) << 2) | f.adjacentFace[side];
+            element.neig[side + 1] = (static_cast<int32_t>(slots[f.adjacent[side]]) << 2) | f.adjacentFace[side];
         m.Elems[slots[i]] = element;
-        if (f.outside >= 0) m.Elems[f.outside].neig[f.outsideFace] = int64_t(slots[i]) << 2;
+        if (f.outside >= 0) m.Elems[f.outside].neig[f.outsideFace] = static_cast<int32_t>(slots[i]) << 2;
         m.Nodes[node].tet = slots[i];
         for (int v : f.vertices) {
             if (v == m.ghost) p.ghostTet = slots[i];
-            else if (!p.request.deferP2T) m.Nodes[v].tet = slots[i];
+            else if (!p.request.deferP2T && !p.request.skipOldP2T) m.Nodes[v].tet = slots[i];
         }
     }
     p.status = BWStatus::Inserted;
@@ -829,7 +806,7 @@ void finishBW(DT& m, BWPlan& p, int thread) {
     for (int t : p.cavity) {
         if (thread < 0) m.DelEle(t); else m.DelEle(t, thread);
     }
-    if (p.request.deferP2T) {
+    if (p.request.deferP2T && !p.request.skipOldP2T) {
         // All independent commits have finished. Shared old vertices may now
         // choose any incident new tetrahedron without racing another worker.
         for (size_t i = 0; i < p.faces.size(); ++i)

@@ -61,7 +61,8 @@ public:
 };
 
 // The main meshing flow uses serial insertion for thread-count-independent state.
-void insertDelaunayPointsSerial(DT& mesh, const std::vector<int>& order);
+void insertDelaunayPointsSerial(DT& mesh, const std::vector<int>& order,
+                                const double* filterMin = nullptr, const double* filterMax = nullptr);
 // Retained spatial-batch implementation for callers explicitly choosing it.
 void insertDelaunayPointsParallel(DT& mesh, const std::vector<int>& order);
 void refineBWParallel(DT& mesh, Args& args);

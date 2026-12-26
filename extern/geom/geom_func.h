@@ -56,13 +56,49 @@ namespace dt {
         private:
             double previousOrient, previousSphere;
         };
+		extern thread_local double orientStaticBound;
+		extern thread_local double sphereStaticBound;
 		double fixedSplitPoint(double s1, double s2, double pnt1, double pnt2);
 		double orient2d(double* pa, double* pb, double* pc);
-		double orient3d(double* pa, double* pb, double* pc, double* pd);
+		double orient3d_slow(double* pa, double* pb, double* pc, double* pd);
+		inline double orient3d(double* pa, double* pb, double* pc, double* pd)
+		{
+			const double adx = pa[0] - pd[0], bdx = pb[0] - pd[0], cdx = pc[0] - pd[0];
+			const double ady = pa[1] - pd[1], bdy = pb[1] - pd[1], cdy = pc[1] - pd[1];
+			const double adz = pa[2] - pd[2], bdz = pb[2] - pd[2], cdz = pc[2] - pd[2];
+			const double det = adz * (bdx * cdy - cdx * bdy)
+				+ bdz * (cdx * ady - adx * cdy)
+				+ cdz * (adx * bdy - bdx * ady);
+			if (det > orientStaticBound || -det > orientStaticBound) return det;
+			return orient3d_slow(pa, pb, pc, pd);
+		}
 		//double orient2dIn3dAbsFast(double* pa, double* pb, double* pc);
 		double orient3dexact(double* pa, double* pb, double* pc, double* pd);
 		double incircle(double*, double*, double*, double*);
-		double insphere(double* pa, double* pb, double* pc, double* pd, double* pe);
+		double insphere_slow(double* pa, double* pb, double* pc, double* pd, double* pe);
+		inline double insphere(double* pa, double* pb, double* pc, double* pd, double* pe)
+		{
+			const double aex = pa[0] - pe[0], bex = pb[0] - pe[0], cex = pc[0] - pe[0], dex = pd[0] - pe[0];
+			const double aey = pa[1] - pe[1], bey = pb[1] - pe[1], cey = pc[1] - pe[1], dey = pd[1] - pe[1];
+			const double aez = pa[2] - pe[2], bez = pb[2] - pe[2], cez = pc[2] - pe[2], dez = pd[2] - pe[2];
+			const double ab = aex * bey - bex * aey;
+			const double bc = bex * cey - cex * bey;
+			const double cd = cex * dey - dex * cey;
+			const double da = dex * aey - aex * dey;
+			const double ac = aex * cey - cex * aey;
+			const double bd = bex * dey - dex * bey;
+			const double abc = aez * bc - bez * ac + cez * ab;
+			const double bcd = bez * cd - cez * bd + dez * bc;
+			const double cda = cez * da + dez * ac + aez * cd;
+			const double dab = dez * ab + aez * bd + bez * da;
+			const double alift = aex * aex + aey * aey + aez * aez;
+			const double blift = bex * bex + bey * bey + bez * bez;
+			const double clift = cex * cex + cey * cey + cez * cez;
+			const double dlift = dex * dex + dey * dey + dez * dez;
+			const double det = (dlift * abc - clift * dab) + (blift * cda - alift * bcd);
+			if (det > sphereStaticBound || -det > sphereStaticBound) return det;
+			return insphere_slow(pa, pb, pc, pd, pe);
+		}
 		double insphereexact(double* pa, double* pb, double* pc, double* pd, double* pe);
 		int proj_coplanr_points(double p1[3], double p2[3], double p3[3], double p4[][3], double proj1[2], double proj2[2], double proj3[2], double proj4[][2], int nOth);
 		double vec_val(double* vec);

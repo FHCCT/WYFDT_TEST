@@ -28,6 +28,8 @@ struct BWRequest {
     bool collectLockNodes = true;
     // Refinement only: commit writes the new node; finishBW serially updates old-node P2T.
     bool deferP2T = false;
+    // Serial initial Delaunay / refinement: skip old-node P2T writes entirely; caller refreshes once at end.
+    bool skipOldP2T = false;
     int info = 0;
     BWAcceptance acceptance = BWAcceptance::Default;
     int initShell = 0;
@@ -65,12 +67,7 @@ struct BWScratchTable {
     // Dense entity IDs in the serial input pass avoid repeated hashing.
     // Resize before planning, while no references to entries are held.
     void index(size_t size);
-    // Initial serial insertion only: borrow mesh flags during planning and
-    // restore them with clear() before allocating or committing any cells.
-    void borrowInitialFlags(DT& mesh);
 private:
-    DT* initialMesh = nullptr;
-    std::vector<std::pair<int, int64_t>> savedFlags;
     std::vector<int64_t> indexedValues;
     std::vector<uint32_t> indexedStamps;
     uint32_t indexedEpoch = 0;
